@@ -13,10 +13,11 @@ import sqlite3
 import time
 import uuid
 from contextlib import closing, contextmanager
+from datetime import date
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 NAME_CHARS = 60
 BOAT_NAME_CHARS = 80
@@ -102,6 +103,57 @@ ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT '';
 """
 
 
+MIGRATE_6_TO_7 = """
+CREATE TABLE inventory_items (
+  id TEXT PRIMARY KEY, boat_id TEXT NOT NULL REFERENCES boats(id) ON DELETE CASCADE, name TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '', location TEXT NOT NULL DEFAULT '', quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity >= 0),
+  condition TEXT NOT NULL DEFAULT '', serial TEXT NOT NULL DEFAULT '', value_cents INTEGER CHECK (value_cents IS NULL OR value_cents >= 0),
+  notes TEXT NOT NULL DEFAULT '', updated_by TEXT NOT NULL REFERENCES users(id), updated_at REAL NOT NULL);
+CREATE INDEX inventory_boat ON inventory_items(boat_id, name);
+CREATE TABLE inventory_links (
+  id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES inventory_items(id) ON DELETE CASCADE,
+  label TEXT NOT NULL DEFAULT '', url TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE INDEX inventory_links_item ON inventory_links(item_id);
+CREATE TABLE checklist_templates (
+  id TEXT PRIMARY KEY, boat_id TEXT NOT NULL REFERENCES boats(id) ON DELETE CASCADE, name TEXT NOT NULL,
+  created_by TEXT NOT NULL REFERENCES users(id), created_at REAL NOT NULL);
+CREATE TABLE checklist_template_items (
+  template_id TEXT NOT NULL REFERENCES checklist_templates(id) ON DELETE CASCADE, position INTEGER NOT NULL, text TEXT NOT NULL,
+  PRIMARY KEY (template_id, position));
+CREATE TABLE checklist_runs (
+  id TEXT PRIMARY KEY, boat_id TEXT NOT NULL REFERENCES boats(id) ON DELETE CASCADE, name TEXT NOT NULL,
+  booking_id TEXT REFERENCES bookings(id) ON DELETE SET NULL, created_by TEXT NOT NULL REFERENCES users(id), created_at REAL NOT NULL);
+CREATE TABLE checklist_run_items (
+  run_id TEXT NOT NULL REFERENCES checklist_runs(id) ON DELETE CASCADE, position INTEGER NOT NULL, text TEXT NOT NULL,
+  checked_by TEXT REFERENCES users(id), checked_at REAL, PRIMARY KEY (run_id, position));
+CREATE TABLE engine_hour_readings (
+  id TEXT PRIMARY KEY, boat_id TEXT NOT NULL REFERENCES boats(id) ON DELETE CASCADE, date TEXT NOT NULL,
+  hours REAL NOT NULL CHECK (hours >= 0), created_by TEXT NOT NULL REFERENCES users(id), created_at REAL NOT NULL);
+CREATE INDEX hours_boat ON engine_hour_readings(boat_id);
+CREATE TABLE maintenance_schedules (
+  id TEXT PRIMARY KEY, boat_id TEXT NOT NULL REFERENCES boats(id) ON DELETE CASCADE, description TEXT NOT NULL,
+  every_days INTEGER CHECK (every_days IS NULL OR every_days > 0), every_hours REAL CHECK (every_hours IS NULL OR every_hours > 0),
+  last_done_date TEXT, last_done_hours REAL, base_date TEXT NOT NULL, base_hours REAL NOT NULL DEFAULT 0,
+  created_by TEXT NOT NULL REFERENCES users(id), created_at REAL NOT NULL,
+  CHECK (every_days IS NOT NULL OR every_hours IS NOT NULL));
+CREATE TABLE maintenance_entries (
+  id TEXT PRIMARY KEY, boat_id TEXT NOT NULL REFERENCES boats(id) ON DELETE CASCADE, date TEXT NOT NULL, engine_hours REAL,
+  description TEXT NOT NULL, cost_cents INTEGER CHECK (cost_cents IS NULL OR cost_cents >= 0),
+  schedule_id TEXT REFERENCES maintenance_schedules(id) ON DELETE SET NULL,
+  created_by TEXT NOT NULL REFERENCES users(id), created_at REAL NOT NULL);
+CREATE INDEX maintenance_boat ON maintenance_entries(boat_id, date);
+CREATE TABLE boat_gallery (
+  id TEXT PRIMARY KEY, boat_id TEXT NOT NULL REFERENCES boats(id) ON DELETE CASCADE, data BLOB NOT NULL,
+  caption TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL REFERENCES users(id), created_at REAL NOT NULL);
+CREATE INDEX gallery_boat ON boat_gallery(boat_id, created_at);
+CREATE TABLE cost_entries (
+  id TEXT PRIMARY KEY, boat_id TEXT NOT NULL REFERENCES boats(id) ON DELETE CASCADE, date TEXT NOT NULL, description TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '', amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  paid_by TEXT NOT NULL REFERENCES users(id), created_by TEXT NOT NULL REFERENCES users(id), created_at REAL NOT NULL);
+CREATE INDEX costs_boat ON cost_entries(boat_id, date);
+"""
+
+
 class StoreError(Exception):
     """A request the store refuses (a duplicate email, an overlapping booking). The message is safe to show the user."""
 
@@ -118,8 +170,9 @@ class Store:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
                 db.executescript(SCHEMA)
+                db.executescript(MIGRATE_6_TO_7)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            elif version in (1, 2, 3, 4, 5):
+            elif version in (1, 2, 3, 4, 5, 6):
                 if version == 1:
                     db.executescript(MIGRATE_1_TO_2)
                 if version in (1, 2):
@@ -128,7 +181,9 @@ class Store:
                     db.executescript(MIGRATE_3_TO_4)
                 if version in (1, 2, 3, 4):
                     db.executescript(MIGRATE_4_TO_5)
-                db.executescript(MIGRATE_5_TO_6)
+                if version < 6:
+                    db.executescript(MIGRATE_5_TO_6)
+                db.executescript(MIGRATE_6_TO_7)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             elif version != SCHEMA_VERSION:
                 raise StoreError(f"the database has schema version {version}; this program expects {SCHEMA_VERSION}")
@@ -593,6 +648,269 @@ class Store:
         return trips
 
 
+
+    # ---- the boat's workspace: inventory, checklists, maintenance, gallery, costs --------------------------------------------------------------
+
+    def list_inventory(self, boat_id: str) -> List[Dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute("SELECT i.*, u.name AS updated_by_name FROM inventory_items i JOIN users u ON u.id = i.updated_by "
+                              "WHERE i.boat_id = ? ORDER BY i.category COLLATE NOCASE, i.name COLLATE NOCASE", (boat_id,)).fetchall()
+            items = [dict(r) for r in rows]
+            for item in items:
+                item["links"] = [dict(r) for r in db.execute("SELECT id, label, url FROM inventory_links WHERE item_id = ? ORDER BY created_at, id",
+                                                             (item["id"],)).fetchall()]
+        return items
+
+    def add_inventory_link(self, item_id: str, boat_id: str, label: str, url: str) -> str:
+        """A link to a manual or document. Only web addresses are kept; anything else (a file path, a script) is refused."""
+        url = _clean_url(url)
+        label = _optional_text(label, 120) or url
+        link_id = uuid.uuid4().hex
+        with self._connect() as db:
+            if not db.execute("SELECT 1 FROM inventory_items WHERE id = ? AND boat_id = ?", (item_id, boat_id)).fetchone():
+                raise StoreError("that item is not on this boat")
+            if db.execute("SELECT COUNT(*) FROM inventory_links WHERE item_id = ?", (item_id,)).fetchone()[0] >= MAX_LINKS_PER_ITEM:
+                raise StoreError(f"an item holds at most {MAX_LINKS_PER_ITEM} links")
+            db.execute("INSERT INTO inventory_links (id, item_id, label, url, created_at) VALUES (?, ?, ?, ?, ?)", (link_id, item_id, label, url, time.time()))
+        return link_id
+
+    def delete_inventory_link(self, link_id: str, item_id: str, boat_id: str) -> None:
+        with self._connect() as db:
+            cur = db.execute("DELETE FROM inventory_links WHERE id = ? AND item_id = ? AND item_id IN (SELECT id FROM inventory_items WHERE boat_id = ?)",
+                             (link_id, item_id, boat_id))
+            if cur.rowcount == 0:
+                raise StoreError("that link is not on this item")
+
+    def create_inventory_item(self, boat_id: str, user_id: str, fields: Dict[str, Any]) -> str:
+        item = _clean_inventory(fields)
+        item_id, now = uuid.uuid4().hex, time.time()
+        with self._connect() as db:
+            _require_boat(db, boat_id)
+            db.execute("INSERT INTO inventory_items (id, boat_id, name, category, location, quantity, condition, serial, value_cents, notes, updated_by, updated_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (item_id, boat_id, item["name"], item["category"], item["location"], item["quantity"], item["condition"], item["serial"],
+                        item["value_cents"], item["notes"], user_id, now))
+        return item_id
+
+    def update_inventory_item(self, item_id: str, boat_id: str, user_id: str, fields: Dict[str, Any]) -> None:
+        item = _clean_inventory(fields)
+        with self._connect() as db:
+            cur = db.execute("UPDATE inventory_items SET name = ?, category = ?, location = ?, quantity = ?, condition = ?, serial = ?, value_cents = ?, "
+                             "notes = ?, updated_by = ?, updated_at = ? WHERE id = ? AND boat_id = ?",
+                             (item["name"], item["category"], item["location"], item["quantity"], item["condition"], item["serial"], item["value_cents"],
+                              item["notes"], user_id, time.time(), item_id, boat_id))
+            if cur.rowcount == 0:
+                raise StoreError("that item is not on this boat")
+
+    def delete_inventory_item(self, item_id: str, boat_id: str) -> None:
+        with self._connect() as db:
+            cur = db.execute("DELETE FROM inventory_items WHERE id = ? AND boat_id = ?", (item_id, boat_id))
+            if cur.rowcount == 0:
+                raise StoreError("that item is not on this boat")
+
+    def list_checklists(self, boat_id: str) -> Dict[str, List[Dict[str, Any]]]:
+        with self._connect() as db:
+            templates = [dict(r) for r in db.execute("SELECT * FROM checklist_templates WHERE boat_id = ? ORDER BY name COLLATE NOCASE", (boat_id,)).fetchall()]
+            for template in templates:
+                template["items"] = [r["text"] for r in db.execute("SELECT text FROM checklist_template_items WHERE template_id = ? ORDER BY position",
+                                                                    (template["id"],)).fetchall()]
+            runs = [dict(r) for r in db.execute("SELECT r.*, b.title AS booking_title FROM checklist_runs r LEFT JOIN bookings b ON b.id = r.booking_id "
+                                                "WHERE r.boat_id = ? ORDER BY r.created_at DESC LIMIT 50", (boat_id,)).fetchall()]
+            for run in runs:
+                run["items"] = [dict(r) for r in db.execute("SELECT i.position, i.text, i.checked_at, u.name AS checked_by_name FROM checklist_run_items i "
+                                                            "LEFT JOIN users u ON u.id = i.checked_by WHERE i.run_id = ? ORDER BY i.position", (run["id"],)).fetchall()]
+        return {"templates": templates, "runs": runs}
+
+    def create_checklist_template(self, boat_id: str, user_id: str, name: str, items: List[str]) -> str:
+        name, lines = _clean_checklist(name, items)
+        template_id = uuid.uuid4().hex
+        with self._connect() as db:
+            _require_boat(db, boat_id)
+            db.execute("INSERT INTO checklist_templates (id, boat_id, name, created_by, created_at) VALUES (?, ?, ?, ?, ?)",
+                       (template_id, boat_id, name, user_id, time.time()))
+            db.executemany("INSERT INTO checklist_template_items (template_id, position, text) VALUES (?, ?, ?)",
+                           [(template_id, i, text) for i, text in enumerate(lines)])
+        return template_id
+
+    def delete_checklist_template(self, template_id: str, boat_id: str) -> None:
+        with self._connect() as db:
+            cur = db.execute("DELETE FROM checklist_templates WHERE id = ? AND boat_id = ?", (template_id, boat_id))
+            if cur.rowcount == 0:
+                raise StoreError("that template is not on this boat")
+
+    def create_checklist_run(self, boat_id: str, user_id: str, name: str, items: List[str], template_id: Optional[str], booking_id: Optional[str]) -> str:
+        """A run is a copy: a template's items are copied in, so later changes to the template do not touch a run already in use."""
+        with self._connect() as db:
+            _require_boat(db, boat_id)
+            if template_id:
+                row = db.execute("SELECT name FROM checklist_templates WHERE id = ? AND boat_id = ?", (template_id, boat_id)).fetchone()
+                if not row:
+                    raise StoreError("that template is not on this boat")
+                items = [r["text"] for r in db.execute("SELECT text FROM checklist_template_items WHERE template_id = ? ORDER BY position", (template_id,)).fetchall()]
+                name = name.strip() or row["name"]
+            if booking_id and not db.execute("SELECT 1 FROM bookings WHERE id = ? AND boat_id = ?", (booking_id, boat_id)).fetchone():
+                raise StoreError("that booking is not on this boat")
+            name, lines = _clean_checklist(name, items)
+            run_id = uuid.uuid4().hex
+            db.execute("INSERT INTO checklist_runs (id, boat_id, name, booking_id, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                       (run_id, boat_id, name, booking_id, user_id, time.time()))
+            db.executemany("INSERT INTO checklist_run_items (run_id, position, text) VALUES (?, ?, ?)", [(run_id, i, text) for i, text in enumerate(lines)])
+        return run_id
+
+    def set_checklist_item(self, run_id: str, boat_id: str, position: int, checked: bool, user_id: str) -> None:
+        with self._connect() as db:
+            if not db.execute("SELECT 1 FROM checklist_runs WHERE id = ? AND boat_id = ?", (run_id, boat_id)).fetchone():
+                raise StoreError("that checklist is not on this boat")
+            now = time.time() if checked else None
+            cur = db.execute("UPDATE checklist_run_items SET checked_by = ?, checked_at = ? WHERE run_id = ? AND position = ?",
+                             (user_id if checked else None, now, run_id, position))
+            if cur.rowcount == 0:
+                raise StoreError("that item is not on this checklist")
+
+    def delete_checklist_run(self, run_id: str, boat_id: str) -> None:
+        with self._connect() as db:
+            cur = db.execute("DELETE FROM checklist_runs WHERE id = ? AND boat_id = ?", (run_id, boat_id))
+            if cur.rowcount == 0:
+                raise StoreError("that checklist is not on this boat")
+
+    def maintenance(self, boat_id: str) -> Dict[str, Any]:
+        """The raw records for the maintenance page: the readings, the entries (newest first) and the schedules."""
+        with self._connect() as db:
+            readings = [dict(r) for r in db.execute("SELECT id, date, hours, created_at FROM engine_hour_readings WHERE boat_id = ? ORDER BY date DESC, created_at DESC", (boat_id,)).fetchall()]
+            entries = [dict(r) for r in db.execute("SELECT e.*, u.name AS created_by_name FROM maintenance_entries e JOIN users u ON u.id = e.created_by "
+                                                   "WHERE e.boat_id = ? ORDER BY e.date DESC, e.created_at DESC", (boat_id,)).fetchall()]
+            schedules = [dict(r) for r in db.execute("SELECT * FROM maintenance_schedules WHERE boat_id = ? ORDER BY description COLLATE NOCASE", (boat_id,)).fetchall()]
+        return {"readings": readings, "entries": entries, "schedules": schedules}
+
+    def add_hours_reading(self, boat_id: str, user_id: str, date_iso: str, hours: float) -> None:
+        _check_date(date_iso)
+        _check_hours(hours)
+        with self._connect() as db:
+            _require_boat(db, boat_id)
+            db.execute("INSERT INTO engine_hour_readings (id, boat_id, date, hours, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                       (uuid.uuid4().hex, boat_id, date_iso, hours, user_id, time.time()))
+
+    def add_maintenance_entry(self, boat_id: str, user_id: str, date_iso: str, description: str, engine_hours: Optional[float],
+                              cost_cents: Optional[int], schedule_id: Optional[str] = None) -> str:
+        _check_date(date_iso)
+        description = _required_text(description, "a maintenance entry needs a description", 500)
+        if engine_hours is not None:
+            _check_hours(engine_hours)
+        _check_cents(cost_cents)
+        entry_id = uuid.uuid4().hex
+        with self._connect() as db:
+            _require_boat(db, boat_id)
+            if schedule_id and not db.execute("SELECT 1 FROM maintenance_schedules WHERE id = ? AND boat_id = ?", (schedule_id, boat_id)).fetchone():
+                raise StoreError("that schedule is not on this boat")
+            db.execute("INSERT INTO maintenance_entries (id, boat_id, date, engine_hours, description, cost_cents, schedule_id, created_by, created_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (entry_id, boat_id, date_iso, engine_hours, description, cost_cents, schedule_id, user_id, time.time()))
+        return entry_id
+
+    def create_schedule(self, boat_id: str, user_id: str, description: str, every_days: Optional[int], every_hours: Optional[float],
+                        today_iso: str, current_hours: Optional[float]) -> str:
+        description = _required_text(description, "a schedule needs a description", 200)
+        if every_days is None and every_hours is None:
+            raise StoreError("a schedule repeats every so many days, every so many engine hours, or both")
+        if every_days is not None and every_days < 1:
+            raise StoreError("a schedule's days must be at least 1")
+        if every_hours is not None and every_hours <= 0:
+            raise StoreError("a schedule's engine hours must be more than 0")
+        _check_date(today_iso)
+        schedule_id = uuid.uuid4().hex
+        with self._connect() as db:
+            _require_boat(db, boat_id)
+            db.execute("INSERT INTO maintenance_schedules (id, boat_id, description, every_days, every_hours, base_date, base_hours, created_by, created_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (schedule_id, boat_id, description, every_days, every_hours, today_iso,
+                                                             float(current_hours or 0.0), user_id, time.time()))
+        return schedule_id
+
+    def delete_schedule(self, schedule_id: str, boat_id: str) -> None:
+        with self._connect() as db:
+            cur = db.execute("DELETE FROM maintenance_schedules WHERE id = ? AND boat_id = ?", (schedule_id, boat_id))
+            if cur.rowcount == 0:
+                raise StoreError("that schedule is not on this boat")
+
+    def complete_schedule(self, schedule_id: str, boat_id: str, user_id: str, date_iso: str, engine_hours: Optional[float], cost_cents: Optional[int]) -> str:
+        """Record that a schedule was done: a maintenance entry, and the schedule's next due point moves from that date and those hours."""
+        _check_date(date_iso)
+        if engine_hours is not None:
+            _check_hours(engine_hours)
+        _check_cents(cost_cents)
+        with self._connect() as db:
+            row = db.execute("SELECT description, every_hours FROM maintenance_schedules WHERE id = ? AND boat_id = ?", (schedule_id, boat_id)).fetchone()
+            if not row:
+                raise StoreError("that schedule is not on this boat")
+            if row["every_hours"] is not None and engine_hours is None:
+                raise StoreError("record the engine hours when it is done: this schedule repeats by engine hours")
+            entry_id = uuid.uuid4().hex
+            db.execute("INSERT INTO maintenance_entries (id, boat_id, date, engine_hours, description, cost_cents, schedule_id, created_by, created_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (entry_id, boat_id, date_iso, engine_hours, row["description"], cost_cents, schedule_id, user_id, time.time()))
+            db.execute("UPDATE maintenance_schedules SET last_done_date = ?, last_done_hours = ? WHERE id = ?", (date_iso, engine_hours, schedule_id))
+        return entry_id
+
+    def list_gallery(self, boat_id: str) -> List[Dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute("SELECT id, caption, created_at FROM boat_gallery WHERE boat_id = ? ORDER BY created_at, id", (boat_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def gallery_image(self, boat_id: str, photo_id: str) -> Optional[bytes]:
+        with self._connect() as db:
+            row = db.execute("SELECT data FROM boat_gallery WHERE id = ? AND boat_id = ?", (photo_id, boat_id)).fetchone()
+        return bytes(row["data"]) if row else None
+
+    def add_gallery_photo(self, boat_id: str, user_id: str, data: bytes, caption: str) -> str:
+        """`data` must already be checked and re-encoded by photos.process_photo."""
+        caption = _optional_text(caption, 300)
+        photo_id = uuid.uuid4().hex
+        with self._connect() as db:
+            _require_boat(db, boat_id)
+            if db.execute("SELECT COUNT(*) FROM boat_gallery WHERE boat_id = ?", (boat_id,)).fetchone()[0] >= MAX_GALLERY_PHOTOS:
+                raise StoreError(f"a boat's gallery holds at most {MAX_GALLERY_PHOTOS} photos; remove one first")
+            db.execute("INSERT INTO boat_gallery (id, boat_id, data, caption, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                       (photo_id, boat_id, data, caption, user_id, time.time()))
+        return photo_id
+
+    def update_gallery_caption(self, photo_id: str, boat_id: str, caption: str) -> None:
+        caption = _optional_text(caption, 300)
+        with self._connect() as db:
+            cur = db.execute("UPDATE boat_gallery SET caption = ? WHERE id = ? AND boat_id = ?", (caption, photo_id, boat_id))
+            if cur.rowcount == 0:
+                raise StoreError("that photo is not in this boat's gallery")
+
+    def delete_gallery_photo(self, photo_id: str, boat_id: str) -> None:
+        with self._connect() as db:
+            cur = db.execute("DELETE FROM boat_gallery WHERE id = ? AND boat_id = ?", (photo_id, boat_id))
+            if cur.rowcount == 0:
+                raise StoreError("that photo is not in this boat's gallery")
+
+    def list_costs(self, boat_id: str) -> List[Dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute("SELECT c.*, u.name AS paid_by_name FROM cost_entries c JOIN users u ON u.id = c.paid_by "
+                              "WHERE c.boat_id = ? ORDER BY c.date DESC, c.created_at DESC", (boat_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_cost(self, boat_id: str, user_id: str, date_iso: str, description: str, category: str, amount_cents: int, paid_by: str) -> str:
+        _check_date(date_iso)
+        description = _required_text(description, "a cost needs a description", 200)
+        category = _optional_text(category, 60)
+        if not isinstance(amount_cents, int) or amount_cents <= 0:
+            raise StoreError("a cost must be more than zero")
+        cost_id = uuid.uuid4().hex
+        with self._connect() as db:
+            _require_boat(db, boat_id)
+            if not db.execute("SELECT 1 FROM memberships WHERE boat_id = ? AND user_id = ?", (boat_id, paid_by)).fetchone():
+                raise StoreError("the person who paid must belong to this boat")
+            db.execute("INSERT INTO cost_entries (id, boat_id, date, description, category, amount_cents, paid_by, created_by, created_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (cost_id, boat_id, date_iso, description, category, amount_cents, paid_by, user_id, time.time()))
+        return cost_id
+
+    def delete_cost(self, cost_id: str, boat_id: str) -> None:
+        with self._connect() as db:
+            cur = db.execute("DELETE FROM cost_entries WHERE id = ? AND boat_id = ?", (cost_id, boat_id))
+            if cur.rowcount == 0:
+                raise StoreError("that cost is not on this boat")
+
+
 _BOAT_SELECT = """SELECT b.id, b.name, b.home_port, b.description, b.timezone, b.status, b.created_by, b.created_at,
   (SELECT COUNT(*) FROM memberships m WHERE m.boat_id = b.id AND m.role = 'owner') AS owner_count,
   (SELECT COUNT(*) FROM memberships m WHERE m.boat_id = b.id AND m.role = 'crew') AS crew_count,
@@ -602,6 +920,87 @@ _BOAT_SELECT = """SELECT b.id, b.name, b.home_port, b.description, b.timezone, b
 
 _REQUEST_SELECT = """SELECT r.id, r.boat_id, b.name AS boat_name, r.user_id, u.name AS user_name, r.role, r.share_percent, r.message, r.status, r.created_at
   FROM join_requests r JOIN boats b ON b.id = r.boat_id JOIN users u ON u.id = r.user_id"""
+
+
+
+MAX_GALLERY_PHOTOS = 200
+MAX_LINKS_PER_ITEM = 20
+
+
+def _clean_url(value: Any) -> str:
+    """Only http and https addresses, at most 500 characters, with no spaces."""
+    url = str(value or "").strip()
+    if not url or len(url) > 500 or any(ch.isspace() for ch in url):
+        raise StoreError("a link must be a web address (http or https) of at most 500 characters, with no spaces")
+    if not (url.startswith("https://") or url.startswith("http://")) or len(url.split("://", 1)[1]) == 0:
+        raise StoreError("a link must start with https:// or http://")
+    return url
+
+
+def _require_boat(db: sqlite3.Connection, boat_id: str) -> None:
+    if not db.execute("SELECT 1 FROM boats WHERE id = ?", (boat_id,)).fetchone():
+        raise StoreError("no such boat")
+
+
+def _required_text(value: Any, message: str, limit: int) -> str:
+    text = str(value or "").strip()
+    if not text:
+        raise StoreError(message)
+    if len(text) > limit:
+        raise StoreError(f"that is too long (at most {limit} characters)")
+    return text
+
+
+def _optional_text(value: Any, limit: int) -> str:
+    text = str(value or "").strip()
+    if len(text) > limit:
+        raise StoreError(f"that is too long (at most {limit} characters)")
+    return text
+
+
+def _check_date(value: str) -> None:
+    try:
+        date.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise StoreError("the date must be a real date")
+
+
+def _check_hours(hours: float) -> None:
+    if not isinstance(hours, (int, float)) or hours < 0 or hours > 1_000_000:
+        raise StoreError("engine hours must be a number from 0 to 1,000,000")
+
+
+def _check_cents(cents: Optional[int]) -> None:
+    if cents is not None and (not isinstance(cents, int) or cents < 0):
+        raise StoreError("a cost must be zero or more")
+
+
+def _clean_inventory(fields: Dict[str, Any]) -> Dict[str, Any]:
+    quantity = fields.get("quantity", 1)
+    if not isinstance(quantity, int) or quantity < 0:
+        raise StoreError("quantity must be a whole number, zero or more")
+    value = fields.get("value_cents")
+    _check_cents(value)
+    return {
+        "name": _required_text(fields.get("name"), "an item needs a name", 200),
+        "category": _optional_text(fields.get("category"), 60),
+        "location": _optional_text(fields.get("location"), 120),
+        "quantity": quantity,
+        "condition": _optional_text(fields.get("condition"), 60),
+        "serial": _optional_text(fields.get("serial"), 120),
+        "value_cents": value,
+        "notes": _optional_text(fields.get("notes"), 1000),
+    }
+
+
+def _clean_checklist(name: str, items: List[str]) -> Tuple[str, List[str]]:
+    name = _required_text(name, "a checklist needs a name", 120)
+    lines = [str(item).strip() for item in items if str(item).strip()]
+    if not lines:
+        raise StoreError("a checklist needs at least one item")
+    if len(lines) > 200 or any(len(line) > 200 for line in lines):
+        raise StoreError("a checklist holds at most 200 items of 200 characters each")
+    return name, lines
 
 
 def _log_share(db: sqlite3.Connection, boat_id: str, user_id: str, old: Optional[float], new: Optional[float], when: float) -> None:

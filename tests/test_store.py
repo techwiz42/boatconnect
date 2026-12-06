@@ -8,13 +8,16 @@ from .conftest import DAY, HOUR, T0
 def downgrade(path, version):
     """Turn a database made by the current code back into the one an older version of the program would have left, by undoing each later migration."""
     import sqlite3
-    undo = {1: ["DROP TABLE share_history"],
+    undo = {6: ["DROP TABLE inventory_links", "DROP TABLE inventory_items", "DROP TABLE checklist_run_items", "DROP TABLE checklist_runs",
+                "DROP TABLE checklist_template_items", "DROP TABLE checklist_templates", "DROP TABLE engine_hour_readings",
+                "DROP TABLE maintenance_entries", "DROP TABLE maintenance_schedules", "DROP TABLE boat_gallery", "DROP TABLE cost_entries"],
+            1: ["DROP TABLE share_history"],
             2: ["DROP TABLE calendar_feeds", "ALTER TABLE bookings DROP COLUMN updated_at"],
             3: ["DROP TABLE boat_photos"],
             4: ["DROP TABLE password_resets", "ALTER TABLE users DROP COLUMN email_trips", "ALTER TABLE users DROP COLUMN mail_token"],
             5: ["ALTER TABLE users DROP COLUMN phone"]}
     with sqlite3.connect(path) as db:
-        for step in range(5, version - 1, -1):
+        for step in range(6, version - 1, -1):
             for statement in undo[step]:
                 db.execute(statement)
         db.execute(f"PRAGMA user_version = {version}")

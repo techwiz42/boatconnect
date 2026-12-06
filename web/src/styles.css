@@ -1003,3 +1003,15 @@ input[type="checkbox"] {
   padding: 0.45rem 0.7rem;
   margin: 0.5rem 0;
 }
+
+/* The boat's workspace: records under tabs */
+.workspace .row { flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1rem; }
+.stack { display: flex; flex-direction: column; gap: 1rem; }
+.stack h3 { margin: 0.5rem 0 0; }
+.list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.75rem; }
+.list li { border-bottom: 1px solid var(--line, #ddd); padding-bottom: 0.5rem; }
+.badge.error { background: #fde7e7; color: #8a1c1c; }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 0.75rem; }
+.gallery figure { margin: 0; }
+.gallery img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 6px; display: block; }
+.gallery figcaption { font-size: 0.9rem; display: flex; justify-content: space-between; gap: 0.5rem; }

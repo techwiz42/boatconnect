@@ -12,6 +12,7 @@ import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
@@ -22,7 +23,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from . import auth, emails, ical, photos
+from . import auth, emails, ical, photos, workspace
 from .config import Settings
 from .mail import Mail, Mailer, NoMailer, SmtpMailer
 from .store import BOAT_NAME_CHARS, NAME_CHARS, TEXT_CHARS, Store, StoreError
@@ -190,6 +191,74 @@ class Decision(BaseModel):
     approve: bool
 
 
+class InventoryIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    category: str = Field(default="", max_length=60)
+    location: str = Field(default="", max_length=120)
+    quantity: int = Field(default=1, ge=0, le=100000)
+    condition: str = Field(default="", max_length=60)
+    serial: str = Field(default="", max_length=120)
+    value_cents: Optional[int] = Field(default=None, ge=0, le=10_000_000_00)
+    notes: str = Field(default="", max_length=1000)
+
+
+class LinkIn(BaseModel):
+    label: str = Field(default="", max_length=120)
+    url: str = Field(min_length=1, max_length=500)
+
+
+class ChecklistTemplateIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    items: List[str] = Field(max_length=200)
+
+
+class ChecklistRunIn(BaseModel):
+    name: str = Field(default="", max_length=120)
+    items: List[str] = Field(default_factory=list, max_length=200)
+    template_id: Optional[str] = Field(default=None, max_length=64)
+    booking_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class TickIn(BaseModel):
+    checked: bool
+
+
+class HoursIn(BaseModel):
+    date: str = Field(max_length=10)
+    hours: float = Field(ge=0, le=1_000_000)
+
+
+class MaintenanceIn(BaseModel):
+    date: str = Field(max_length=10)
+    description: str = Field(min_length=1, max_length=500)
+    engine_hours: Optional[float] = Field(default=None, ge=0, le=1_000_000)
+    cost_cents: Optional[int] = Field(default=None, ge=0, le=10_000_000_00)
+
+
+class ScheduleIn(BaseModel):
+    description: str = Field(min_length=1, max_length=200)
+    every_days: Optional[int] = Field(default=None, ge=1, le=3650)
+    every_hours: Optional[float] = Field(default=None, gt=0, le=100_000)
+
+
+class CompleteIn(BaseModel):
+    date: str = Field(max_length=10)
+    engine_hours: Optional[float] = Field(default=None, ge=0, le=1_000_000)
+    cost_cents: Optional[int] = Field(default=None, ge=0, le=10_000_000_00)
+
+
+class CaptionIn(BaseModel):
+    caption: str = Field(default="", max_length=300)
+
+
+class CostIn(BaseModel):
+    date: str = Field(max_length=10)
+    description: str = Field(min_length=1, max_length=200)
+    category: str = Field(default="", max_length=60)
+    amount_cents: int = Field(gt=0, le=10_000_000_00)
+    paid_by: str = Field(max_length=64)
+
+
 class BookingIn(BaseModel):
     title: str = Field(min_length=1, max_length=BOAT_NAME_CHARS)
     start: float
@@ -243,7 +312,9 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
     @app.middleware("http")
     async def protect(request: Request, call_next):
         declared = request.headers.get("content-length")
-        allowed = MAX_PHOTO_BYTES if request.method == "PUT" and request.url.path.endswith("/photo") else MAX_BODY_BYTES
+        path = request.url.path
+        is_photo = (request.method == "PUT" and path.endswith("/photo")) or (request.method == "POST" and path.endswith("/gallery"))
+        allowed = MAX_PHOTO_BYTES if is_photo else MAX_BODY_BYTES
         if declared and declared.isdigit() and int(declared) > allowed:
             response: Response = Response(status_code=413, content='{"detail":"request too large"}', media_type="application/json")
         else:
@@ -598,6 +669,192 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
     async def delete_photo(boat_id: str, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
         await owner_of(boat_id, user)
         await app.state.store.run(app.state.store.delete_photo, boat_id)
+        return {"ok": True}
+
+    # ---- the boat's workspace ------------------------------------------------------------------------------------------------------------------
+    # Owners change these records; members (owners and crew) read them. The gallery is public, as the boat's photo is.
+
+    @app.get("/api/boats/{boat_id}/inventory")
+    async def list_inventory(boat_id: str, user: Dict[str, Any] = Depends(current_user)) -> List[Dict[str, Any]]:
+        await member_of(boat_id, user)
+        return await app.state.store.run(app.state.store.list_inventory, boat_id)
+
+    @app.post("/api/boats/{boat_id}/inventory", status_code=201, dependencies=[Depends(same_origin)])
+    async def add_inventory(boat_id: str, body: InventoryIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
+        await owner_of(boat_id, user, "change the inventory")
+        item_id = await db(app.state.store.create_inventory_item, boat_id, user["id"], body.model_dump())
+        return {"id": item_id}
+
+    @app.put("/api/boats/{boat_id}/inventory/{item_id}", dependencies=[Depends(same_origin)])
+    async def edit_inventory(boat_id: str, item_id: str, body: InventoryIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
+        await owner_of(boat_id, user, "change the inventory")
+        await db(app.state.store.update_inventory_item, item_id, boat_id, user["id"], body.model_dump())
+        return {"ok": True}
+
+    @app.delete("/api/boats/{boat_id}/inventory/{item_id}", dependencies=[Depends(same_origin)])
+    async def remove_inventory(boat_id: str, item_id: str, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
+        await owner_of(boat_id, user, "change the inventory")
+        await db(app.state.store.delete_inventory_item, item_id, boat_id)
+        return {"ok": True}
+
+    @app.post("/api/boats/{boat_id}/inventory/{item_id}/links", status_code=201, dependencies=[Depends(same_origin)])
+    async def add_inventory_link(boat_id: str, item_id: str, body: LinkIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
+        await owner_of(boat_id, user, "change the inventory")
+        link_id = await db(app.state.store.add_inventory_link, item_id, boat_id, body.label.strip(), body.url.strip())
+        return {"id": link_id}
+
+    @app.delete("/api/boats/{boat_id}/inventory/{item_id}/links/{link_id}", dependencies=[Depends(same_origin)])
+    async def remove_inventory_link(boat_id: str, item_id: str, link_id: str, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
+        await owner_of(boat_id, user, "change the inventory")
+        await db(app.state.store.delete_inventory_link, link_id, item_id, boat_id)
+        return {"ok": True}
+
+    @app.get("/api/boats/{boat_id}/checklists")
+    async def list_checklists(boat_id: str, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+        await member_of(boat_id, user)
+        return await app.state.store.run(app.state.store.list_checklists, boat_id)
+
+    @app.post("/api/boats/{boat_id}/checklists/templates", status_code=201, dependencies=[Depends(same_origin)])
+    async def add_checklist_template(boat_id: str, body: ChecklistTemplateIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
+        await owner_of(boat_id, user, "change the checklists")
+        template_id = await db(app.state.store.create_checklist_template, boat_id, user["id"], body.name, body.items)
+        return {"id": template_id}
+
+    @app.delete("/api/boats/{boat_id}/checklists/templates/{template_id}", dependencies=[Depends(same_origin)])
+    async def remove_checklist_template(boat_id: str, template_id: str, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
+        await owner_of(boat_id, user, "change the checklists")
+        await db(app.state.store.delete_checklist_template, template_id, boat_id)
+        return {"ok": True}
+
+    @app.post("/api/boats/{boat_id}/checklists/runs", status_code=201, dependencies=[Depends(same_origin)])
+    async def start_checklist(boat_id: str, body: ChecklistRunIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
+        await owner_of(boat_id, user, "change the checklists")
+        run_id = await db(app.state.store.create_checklist_run, boat_id, user["id"], body.name, body.items, body.template_id, body.booking_id)
+        return {"id": run_id}
+
+    @app.put("/api/boats/{boat_id}/checklists/runs/{run_id}/items/{position}", dependencies=[Depends(same_origin)])
+    async def tick_checklist_item(boat_id: str, run_id: str, position: int, body: TickIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
+        await member_of(boat_id, user)                                             # crew tick off a pre-departure list too
+        await db(app.state.store.set_checklist_item, run_id, boat_id, position, body.checked, user["id"])
+        return {"ok": True}
+
+    @app.delete("/api/boats/{boat_id}/checklists/runs/{run_id}", dependencies=[Depends(same_origin)])
+    async def remove_checklist_run(boat_id: str, run_id: str, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
+        await owner_of(boat_id, user, "change the checklists")
+        await db(app.state.store.delete_checklist_run, run_id, boat_id)
+        return {"ok": True}
+
+    @app.get("/api/boats/{boat_id}/maintenance")
+    async def maintenance_log(boat_id: str, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+        await member_of(boat_id, user)
+        record = await app.state.store.run(app.state.store.maintenance, boat_id)
+        hours = workspace.current_engine_hours([r["hours"] for r in record["readings"]], [e["engine_hours"] for e in record["entries"]])
+        today = date.today()
+        for schedule in record["schedules"]:
+            schedule["due"] = workspace.due_status(schedule, hours, today)
+        return {**record, "current_hours": hours, "today": today.isoformat()}
+
+    @app.post("/api/boats/{boat_id}/maintenance/hours", status_code=201, dependencies=[Depends(same_origin)])
+    async def add_engine_hours(boat_id: str, body: HoursIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
+        await owner_of(boat_id, user, "change the maintenance log")
+        await db(app.state.store.add_hours_reading, boat_id, user["id"], body.date, body.hours)
+        return {"ok": True}
+
+    @app.post("/api/boats/{boat_id}/maintenance/entries", status_code=201, dependencies=[Depends(same_origin)])
+    async def add_maintenance(boat_id: str, body: MaintenanceIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
+        await owner_of(boat_id, user, "change the maintenance log")
+        entry_id = await db(app.state.store.add_maintenance_entry, boat_id, user["id"], body.date, body.description,
+                            body.engine_hours, body.cost_cents)
+        return {"id": entry_id}
+
+    @app.post("/api/boats/{boat_id}/maintenance/schedules", status_code=201, dependencies=[Depends(same_origin)])
+    async def add_schedule(boat_id: str, body: ScheduleIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
+        await owner_of(boat_id, user, "change the maintenance log")
+        record = await app.state.store.run(app.state.store.maintenance, boat_id)
+        hours = workspace.current_engine_hours([r["hours"] for r in record["readings"]], [e["engine_hours"] for e in record["entries"]])
+        schedule_id = await db(app.state.store.create_schedule, boat_id, user["id"], body.description, body.every_days, body.every_hours,
+                               date.today().isoformat(), hours)
+        return {"id": schedule_id}
+
+    @app.delete("/api/boats/{boat_id}/maintenance/schedules/{schedule_id}", dependencies=[Depends(same_origin)])
+    async def remove_schedule(boat_id: str, schedule_id: str, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
+        await owner_of(boat_id, user, "change the maintenance log")
+        await db(app.state.store.delete_schedule, schedule_id, boat_id)
+        return {"ok": True}
+
+    @app.post("/api/boats/{boat_id}/maintenance/schedules/{schedule_id}/done", status_code=201, dependencies=[Depends(same_origin)])
+    async def complete_schedule(boat_id: str, schedule_id: str, body: CompleteIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
+        await owner_of(boat_id, user, "change the maintenance log")
+        entry_id = await db(app.state.store.complete_schedule, schedule_id, boat_id, user["id"], body.date, body.engine_hours, body.cost_cents)
+        return {"id": entry_id}
+
+    @app.get("/api/boats/{boat_id}/gallery")
+    async def list_gallery(boat_id: str, user: Optional[Dict[str, Any]] = Depends(optional_user)) -> List[Dict[str, Any]]:
+        await visible_boat(boat_id, user)                                          # the gallery is public, as the boat is
+        return await app.state.store.run(app.state.store.list_gallery, boat_id)
+
+    @app.post("/api/boats/{boat_id}/gallery", status_code=201, dependencies=[Depends(same_origin)])
+    async def add_gallery_photo(boat_id: str, request: Request, caption: str = Query(default="", max_length=300),
+                                user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
+        await owner_of(boat_id, user, "change the gallery")
+        limit(photos_sent, user["id"], "photo uploads")
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_PHOTO_BYTES:
+                raise HTTPException(status_code=413, detail="that photo is too large; choose a smaller one")
+        try:
+            data = await asyncio.to_thread(photos.process_photo, bytes(body))
+        except photos.PhotoError as error:
+            raise HTTPException(status_code=422, detail=str(error))
+        photo_id = await db(app.state.store.add_gallery_photo, boat_id, user["id"], data, caption)
+        photos_sent.add(user["id"])
+        return {"id": photo_id}
+
+    @app.get("/api/boats/{boat_id}/gallery/{photo_id}")
+    async def gallery_image(boat_id: str, photo_id: str, request: Request, user: Optional[Dict[str, Any]] = Depends(optional_user)) -> Response:
+        await visible_boat(boat_id, user)
+        data = await app.state.store.run(app.state.store.gallery_image, boat_id, photo_id)
+        if data is None:
+            raise HTTPException(status_code=404, detail="no such photo")
+        etag = f'"{photo_id}"'                                                     # a photo is never changed in place, only replaced
+        headers = {"ETag": etag, "Cache-Control": "public, max-age=3600"}
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
+        return Response(content=data, media_type="image/jpeg", headers=headers)
+
+    @app.put("/api/boats/{boat_id}/gallery/{photo_id}", dependencies=[Depends(same_origin)])
+    async def edit_gallery_caption(boat_id: str, photo_id: str, body: CaptionIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
+        await owner_of(boat_id, user, "change the gallery")
+        await db(app.state.store.update_gallery_caption, photo_id, boat_id, body.caption.strip())
+        return {"ok": True}
+
+    @app.delete("/api/boats/{boat_id}/gallery/{photo_id}", dependencies=[Depends(same_origin)])
+    async def remove_gallery_photo(boat_id: str, photo_id: str, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
+        await owner_of(boat_id, user, "change the gallery")
+        await db(app.state.store.delete_gallery_photo, photo_id, boat_id)
+        return {"ok": True}
+
+    @app.get("/api/boats/{boat_id}/costs")
+    async def list_costs(boat_id: str, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+        await member_of(boat_id, user)
+        costs = await app.state.store.run(app.state.store.list_costs, boat_id)
+        members = await app.state.store.run(app.state.store.members, boat_id)
+        owners = [(m["user_id"], m["share_percent"]) for m in members if m["role"] == "owner"]
+        names = {m["user_id"]: m["name"] for m in members}
+        return {"costs": costs, "balances": workspace.balances(costs, owners, names)}
+
+    @app.post("/api/boats/{boat_id}/costs", status_code=201, dependencies=[Depends(same_origin)])
+    async def add_cost(boat_id: str, body: CostIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
+        await owner_of(boat_id, user, "change the costs")
+        cost_id = await db(app.state.store.add_cost, boat_id, user["id"], body.date, body.description, body.category,
+                           body.amount_cents, body.paid_by)
+        return {"id": cost_id}
+
+    @app.delete("/api/boats/{boat_id}/costs/{cost_id}", dependencies=[Depends(same_origin)])
+    async def remove_cost(boat_id: str, cost_id: str, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
+        await owner_of(boat_id, user, "change the costs")
+        await db(app.state.store.delete_cost, cost_id, boat_id)
         return {"ok": True}
 
     @app.get("/api/boats/{boat_id}/photo")

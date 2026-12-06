@@ -7,6 +7,7 @@ import { Calendar } from "./Calendar";
 import { EditBoat } from "./EditBoat";
 import { MessageDialog } from "./MessageDialog";
 import { ShareDialog } from "./ShareDialog";
+import { Workspace } from "./Workspace";
 import { standing } from "./Landing";
 
 const pct = (n: number) => `${Math.round(n * 1e6) / 1e6}%`;
@@ -291,6 +292,10 @@ export function BoatPage() {
             )}
           </aside>
         </div>
+      )}
+
+      {approved && (
+        <Workspace boat={boat} isOwner={boat.my_role === "owner" || !!me?.is_admin} isMember={member} />
       )}
 
       {approved && !member && (
