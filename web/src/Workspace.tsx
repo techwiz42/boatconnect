@@ -2,13 +2,14 @@ import { FormEvent, useCallback, useEffect, useState } from "react";
 import { api, Balance, Boat, ChecklistRun, ChecklistTemplate, CostEntry, GalleryPhoto, InventoryInput, InventoryItem, LedgerReport, Maintenance, Schedule } from "./api";
 import { toUploadJpeg } from "./photo";
 
-type Tab = "gallery" | "inventory" | "checklists" | "maintenance" | "costs";
-const TABS: { id: Tab; label: string; membersOnly: boolean }[] = [
+type Tab = "gallery" | "inventory" | "checklists" | "maintenance" | "costs" | "ledger";
+const TABS: { id: Tab; label: string; membersOnly: boolean; ownersOnly?: boolean }[] = [
   { id: "gallery", label: "Gallery", membersOnly: false },
   { id: "inventory", label: "Inventory", membersOnly: true },
   { id: "checklists", label: "Checklists", membersOnly: true },
   { id: "maintenance", label: "Maintenance", membersOnly: true },
   { id: "costs", label: "Costs", membersOnly: true },
+  { id: "ledger", label: "Ledger", membersOnly: true, ownersOnly: true },
 ];
 
 const money = (cents: number | null): string => (cents === null ? "" : `$${(cents / 100).toFixed(2)}`);
@@ -21,7 +22,7 @@ const errorText = (e: unknown): string => (e instanceof Error ? e.message : "som
 
 /** The boat's working records: the gallery for everyone, the rest for members. Only owners change what is recorded. */
 export function Workspace({ boat, isOwner, isMember }: { boat: Boat; isOwner: boolean; isMember: boolean }) {
-  const tabs = TABS.filter((t) => isMember || !t.membersOnly);
+  const tabs = TABS.filter((t) => (isMember || !t.membersOnly) && (isOwner || !t.ownersOnly));
   const [tab, setTab] = useState<Tab>(isMember ? "inventory" : "gallery");
   return (
     <section className="card workspace">
@@ -37,6 +38,7 @@ export function Workspace({ boat, isOwner, isMember }: { boat: Boat; isOwner: bo
       {tab === "checklists" && <Checklists boatId={boat.id} isOwner={isOwner} />}
       {tab === "maintenance" && <MaintenanceLog boatId={boat.id} isOwner={isOwner} />}
       {tab === "costs" && <Costs boatId={boat.id} isOwner={isOwner} members={boat.members ?? []} />}
+      {tab === "ledger" && isOwner && <LedgerPanel boatId={boat.id} members={boat.members ?? []} />}
     </section>
   );
 }
@@ -530,7 +532,6 @@ function Costs({ boatId, isOwner, members }: { boatId: string; isOwner: boolean;
           </ul>
         </>
       )}
-      {isOwner && owners.length > 0 && <LedgerPanel boatId={boatId} members={members} />}
       {isOwner && owners.length > 0 && (
         <form className="form" onSubmit={add}>
           <h3>Add a cost</h3>
