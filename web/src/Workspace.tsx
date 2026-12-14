@@ -1,5 +1,5 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
-import { api, Balance, Boat, ChecklistRun, ChecklistTemplate, CostEntry, GalleryPhoto, InventoryInput, InventoryItem, Maintenance, Schedule } from "./api";
+import { api, Balance, Boat, ChecklistRun, ChecklistTemplate, CostEntry, GalleryPhoto, InventoryInput, InventoryItem, LedgerReport, Maintenance, Schedule } from "./api";
 import { toUploadJpeg } from "./photo";
 
 type Tab = "gallery" | "inventory" | "checklists" | "maintenance" | "costs";
@@ -387,6 +387,104 @@ const toHours = (text: string): number | null => {
   return text.trim() === "" || Number.isNaN(value) ? null : value;
 };
 
+function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: string; name: string; role: string }[] }) {
+  const owners = members.filter((m) => m.role === "owner");
+  const [start, setStart] = useState("");
+  const [end, setEnd] = useState("");
+  const [report, setReport] = useState<LedgerReport | null>(null);
+  const [error, setError] = useState("");
+  const [settle, setSettle] = useState({ date: today(), memo: "", amount: "", from_user: owners[0]?.user_id ?? "", to_user: owners[1]?.user_id ?? owners[0]?.user_id ?? "" });
+  const [notice, setNotice] = useState("");
+
+  async function load(e?: FormEvent) {
+    e?.preventDefault();
+    setError("");
+    try {
+      setReport(await api.ledger(boatId, start, end));
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  async function record(e: FormEvent) {
+    e.preventDefault();
+    setError("");
+    setNotice("");
+    try {
+      await api.addSettlement(boatId, { date: settle.date, memo: settle.memo.trim(), amount_cents: toCents(settle.amount) ?? 0, from_user: settle.from_user, to_user: settle.to_user });
+      setSettle({ ...settle, memo: "", amount: "" });
+      setNotice("Settlement recorded.");
+      await load();
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [boatId]);
+
+  return (
+    <div className="stack">
+      <h3>Ledger</h3>
+      <form className="form" onSubmit={load}>
+        <label>From<input type="date" value={start} onChange={(e) => setStart(e.target.value)} /></label>
+        <label>To<input type="date" value={end} onChange={(e) => setEnd(e.target.value)} /></label>
+        <button type="submit" className="button">Show</button>
+        <a href={api.ledgerCsvUrl(boatId, start, end)}>Download CSV</a>
+      </form>
+      {error && <p className="error">{error}</p>}
+      {report && (
+        <>
+          <h4>Spending{report.start || report.end ? " in this period" : ""}</h4>
+          <ul className="list">
+            {report.accounts.map((a) => <li key={a.account}>{a.name}: <strong>{money(a.balance_cents)}</strong></li>)}
+            {report.accounts.length === 0 && <li className="hint">Nothing posted in this period.</li>}
+          </ul>
+          <h4>Capital, as of {report.end ?? "today"}</h4>
+          <ul className="list">
+            {report.capital.map((c) => <li key={c.user_id}>{c.name}: {c.balance_cents > 0 ? `is owed ${money(c.balance_cents)}` : `owes ${money(-c.balance_cents)}`}</li>)}
+            {report.capital.length === 0 && <li className="hint">Everyone is square.</li>}
+          </ul>
+          <h4>Journal</h4>
+          <ul className="list">
+            {report.journal.map((j) => (
+              <li key={`${j.source_id}-${j.lines[0]?.account}-${j.date}-${j.lines[0]?.debit_cents}`}>
+                {j.date} — {j.memo || (j.kind === "settlement" ? "Settlement" : "Cost")}
+                {j.lines.map((l) => (
+                  <div key={`${l.account}-${l.debit_cents}-${l.credit_cents}`} className="hint">
+                    {l.account} {l.debit_cents > 0 ? `debit ${money(l.debit_cents)}` : `credit ${money(l.credit_cents)}`}
+                  </div>
+                ))}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      <form className="form" onSubmit={record}>
+        <h4>Record a settlement</h4>
+        <p className="hint">One owner pays another. Use it when money changes hands to square up.</p>
+        <label>Date<input type="date" required value={settle.date} onChange={(e) => setSettle({ ...settle, date: e.target.value })} /></label>
+        <label>Note<input maxLength={200} value={settle.memo} onChange={(e) => setSettle({ ...settle, memo: e.target.value })} /></label>
+        <label>Amount (dollars)<input required inputMode="decimal" value={settle.amount} onChange={(e) => setSettle({ ...settle, amount: e.target.value })} /></label>
+        <label>From
+          <select value={settle.from_user} onChange={(e) => setSettle({ ...settle, from_user: e.target.value })}>
+            {owners.map((m) => <option key={m.user_id} value={m.user_id}>{m.name}</option>)}
+          </select>
+        </label>
+        <label>To
+          <select value={settle.to_user} onChange={(e) => setSettle({ ...settle, to_user: e.target.value })}>
+            {owners.map((m) => <option key={m.user_id} value={m.user_id}>{m.name}</option>)}
+          </select>
+        </label>
+        <button type="submit" className="button">Record settlement</button>
+        {notice && <p className="hint">{notice}</p>}
+      </form>
+    </div>
+  );
+}
+
 function Costs({ boatId, isOwner, members }: { boatId: string; isOwner: boolean; members: { user_id: string; name: string; role: string }[] }) {
   const data = useLoad<{ costs: CostEntry[]; balances: Balance[] }>(() => api.costs(boatId), [boatId]);
   const owners = members.filter((m) => m.role === "owner");
@@ -432,6 +530,7 @@ function Costs({ boatId, isOwner, members }: { boatId: string; isOwner: boolean;
           </ul>
         </>
       )}
+      {isOwner && owners.length > 0 && <LedgerPanel boatId={boatId} members={members} />}
       {isOwner && owners.length > 0 && (
         <form className="form" onSubmit={add}>
           <h3>Add a cost</h3>

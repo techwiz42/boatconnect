@@ -9,6 +9,8 @@ Who may do what:
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -23,7 +25,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from . import auth, emails, ical, photos, workspace
+from . import auth, emails, ical, ledger, photos, workspace
 from .config import Settings
 from .mail import Mail, Mailer, NoMailer, SmtpMailer
 from .store import BOAT_NAME_CHARS, NAME_CHARS, TEXT_CHARS, Store, StoreError
@@ -257,6 +259,14 @@ class CostIn(BaseModel):
     category: str = Field(default="", max_length=60)
     amount_cents: int = Field(gt=0, le=10_000_000_00)
     paid_by: str = Field(max_length=64)
+
+
+class SettlementIn(BaseModel):
+    date: str = Field(max_length=10)
+    memo: str = Field(default="", max_length=200)
+    amount_cents: int = Field(gt=0, le=10_000_000_00)
+    from_user: str = Field(max_length=64)
+    to_user: str = Field(max_length=64)
 
 
 class BookingIn(BaseModel):
@@ -840,9 +850,56 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
         await member_of(boat_id, user)
         costs = await app.state.store.run(app.state.store.list_costs, boat_id)
         members = await app.state.store.run(app.state.store.members, boat_id)
-        owners = [(m["user_id"], m["share_percent"]) for m in members if m["role"] == "owner"]
         names = {m["user_id"]: m["name"] for m in members}
-        return {"costs": costs, "balances": workspace.balances(costs, owners, names)}
+        lines = await app.state.store.run(app.state.store.ledger_lines, boat_id)
+        return {"costs": costs, "balances": ledger.capital_balances(lines, names)}
+
+    def _period(start: Optional[str], end: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+        for value in (start, end):
+            if value is not None:
+                try:
+                    date.fromisoformat(value)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail="dates must be YYYY-MM-DD") from exc
+        return start, end
+
+    @app.get("/api/boats/{boat_id}/ledger")
+    async def get_ledger(boat_id: str, start: Optional[str] = Query(default=None), end: Optional[str] = Query(default=None),
+                         user: Dict[str, Any] = Depends(current_user)) -> Dict[str, Any]:
+        """Owners only. Spending by category for the period; each member's capital balance as of `end`; the journal."""
+        await owner_of(boat_id, user, "see the ledger")
+        start, end = _period(start, end)
+        lines = await app.state.store.run(app.state.store.ledger_lines, boat_id)
+        members = await app.state.store.run(app.state.store.members, boat_id)
+        names = {m["user_id"]: m["name"] for m in members}
+        period = ledger.within(lines, start, end)
+        accounts = [r for r in ledger.account_balances(period, names) if r["kind"] != "capital"]
+        capital = ledger.capital_balances(ledger.within(lines, None, end), names)
+        return {"start": start, "end": end, "accounts": accounts, "capital": capital, "journal": ledger.journal(period)}
+
+    @app.get("/api/boats/{boat_id}/ledger.csv")
+    async def export_ledger(boat_id: str, start: Optional[str] = Query(default=None), end: Optional[str] = Query(default=None),
+                            user: Dict[str, Any] = Depends(current_user)) -> Response:
+        await owner_of(boat_id, user, "export the ledger")
+        start, end = _period(start, end)
+        lines = await app.state.store.run(app.state.store.ledger_lines, boat_id)
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["date", "entry", "kind", "memo", "account", "debit", "credit"])
+        for entry in ledger.journal(ledger.within(lines, start, end)):
+            for l in entry["lines"]:
+                writer.writerow([entry["date"], entry["source_id"], entry["kind"], ledger.csv_safe(entry["memo"]), l["account"],
+                                 ledger.dollars(l["debit_cents"]), ledger.dollars(l["credit_cents"])])
+        name = f"ledger-{start or 'start'}-to-{end or 'today'}.csv"
+        return Response(content=out.getvalue(), media_type="text/csv",
+                        headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    @app.post("/api/boats/{boat_id}/settlements", status_code=201, dependencies=[Depends(same_origin)])
+    async def add_settlement(boat_id: str, body: SettlementIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
+        await owner_of(boat_id, user, "record a settlement")
+        settlement_id = await db(app.state.store.add_settlement, boat_id, user["id"], body.date, body.memo, body.amount_cents,
+                                 body.from_user, body.to_user)
+        return {"id": settlement_id}
 
     @app.post("/api/boats/{boat_id}/costs", status_code=201, dependencies=[Depends(same_origin)])
     async def add_cost(boat_id: str, body: CostIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:

@@ -245,6 +245,29 @@ export interface CostEntry {
   paid_by_name: string;
 }
 
+export interface LedgerAccount {
+  account: string;
+  name: string;
+  kind: "expense" | "allocation";
+  balance_cents: number;
+}
+
+export interface JournalEntry {
+  date: string;
+  source_id: string;
+  kind: "cost" | "settlement";
+  memo: string;
+  lines: { account: string; debit_cents: number; credit_cents: number }[];
+}
+
+export interface LedgerReport {
+  start: string | null;
+  end: string | null;
+  accounts: LedgerAccount[];
+  capital: Balance[];
+  journal: JournalEntry[];
+}
+
 export interface Balance {
   user_id: string;
   name: string;
@@ -305,6 +328,22 @@ export const api = {
   addCost: (boatId: string, c: { date: string; description: string; category: string; amount_cents: number; paid_by: string }) =>
     call<{ id: string }>("POST", `/api/boats/${boatId}/costs`, c),
   removeCost: (boatId: string, costId: string) => call<{ ok: boolean }>("DELETE", `/api/boats/${boatId}/costs/${costId}`),
+  ledger: (boatId: string, start: string, end: string) => {
+    const query = new URLSearchParams();
+    if (start) query.set("start", start);
+    if (end) query.set("end", end);
+    const qs = query.toString();
+    return call<LedgerReport>("GET", `/api/boats/${boatId}/ledger${qs ? `?${qs}` : ""}`);
+  },
+  ledgerCsvUrl: (boatId: string, start: string, end: string) => {
+    const query = new URLSearchParams();
+    if (start) query.set("start", start);
+    if (end) query.set("end", end);
+    const qs = query.toString();
+    return `/api/boats/${boatId}/ledger.csv${qs ? `?${qs}` : ""}`;
+  },
+  addSettlement: (boatId: string, s: { date: string; memo: string; amount_cents: number; from_user: string; to_user: string }) =>
+    call<{ id: string }>("POST", `/api/boats/${boatId}/settlements`, s),
   deleteBoat: (boatId: string) => call<{ ok: boolean }>("DELETE", `/api/boats/${boatId}`),
   boats: () => call<Boat[]>("GET", "/api/boats"),
   boat: (id: string) => call<Boat>("GET", `/api/boats/${id}`),
