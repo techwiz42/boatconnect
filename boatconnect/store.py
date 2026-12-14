@@ -17,7 +17,9 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-SCHEMA_VERSION = 7
+from . import ledger
+
+SCHEMA_VERSION = 8
 
 NAME_CHARS = 60
 BOAT_NAME_CHARS = 80
@@ -154,6 +156,20 @@ CREATE INDEX costs_boat ON cost_entries(boat_id, date);
 """
 
 
+MIGRATE_7_TO_8 = """
+CREATE TABLE ledger_lines (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  boat_id TEXT NOT NULL REFERENCES boats(id) ON DELETE CASCADE,
+  source_id TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('cost', 'settlement')),
+  entry_no INTEGER NOT NULL, date TEXT NOT NULL, memo TEXT NOT NULL DEFAULT '', account TEXT NOT NULL,
+  debit_cents INTEGER NOT NULL DEFAULT 0 CHECK (debit_cents >= 0),
+  credit_cents INTEGER NOT NULL DEFAULT 0 CHECK (credit_cents >= 0),
+  CHECK ((debit_cents > 0) <> (credit_cents > 0)));
+CREATE INDEX ledger_boat ON ledger_lines(boat_id, date, id);
+CREATE INDEX ledger_source ON ledger_lines(source_id);
+"""
+
+
 class StoreError(Exception):
     """A request the store refuses (a duplicate email, an overlapping booking). The message is safe to show the user."""
 
@@ -171,8 +187,9 @@ class Store:
             if version == 0:
                 db.executescript(SCHEMA)
                 db.executescript(MIGRATE_6_TO_7)
+                db.executescript(MIGRATE_7_TO_8)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            elif version in (1, 2, 3, 4, 5, 6):
+            elif version in (1, 2, 3, 4, 5, 6, 7):
                 if version == 1:
                     db.executescript(MIGRATE_1_TO_2)
                 if version in (1, 2):
@@ -183,7 +200,10 @@ class Store:
                     db.executescript(MIGRATE_4_TO_5)
                 if version < 6:
                     db.executescript(MIGRATE_5_TO_6)
-                db.executescript(MIGRATE_6_TO_7)
+                if version < 7:
+                    db.executescript(MIGRATE_6_TO_7)
+                db.executescript(MIGRATE_7_TO_8)
+                _backfill_ledger(db)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             elif version != SCHEMA_VERSION:
                 raise StoreError(f"the database has schema version {version}; this program expects {SCHEMA_VERSION}")
@@ -898,10 +918,12 @@ class Store:
         cost_id = uuid.uuid4().hex
         with self._connect() as db:
             _require_boat(db, boat_id)
-            if not db.execute("SELECT 1 FROM memberships WHERE boat_id = ? AND user_id = ?", (boat_id, paid_by)).fetchone():
-                raise StoreError("the person who paid must belong to this boat")
+            owners = _owners_by_boat(db).get(boat_id, [])
+            if not any(uid == paid_by for uid, _ in owners):
+                raise StoreError("the person who paid must be an owner of this boat; crew do not share costs")
             db.execute("INSERT INTO cost_entries (id, boat_id, date, description, category, amount_cents, paid_by, created_by, created_at) "
                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (cost_id, boat_id, date_iso, description, category, amount_cents, paid_by, user_id, time.time()))
+            _post_ledger(db, boat_id, cost_id, "cost", date_iso, description, ledger.cost_entries(amount_cents, category, paid_by, owners))
         return cost_id
 
     def delete_cost(self, cost_id: str, boat_id: str) -> None:
@@ -909,6 +931,29 @@ class Store:
             cur = db.execute("DELETE FROM cost_entries WHERE id = ? AND boat_id = ?", (cost_id, boat_id))
             if cur.rowcount == 0:
                 raise StoreError("that cost is not on this boat")
+            db.execute("DELETE FROM ledger_lines WHERE source_id = ? AND boat_id = ?", (cost_id, boat_id))
+
+    def add_settlement(self, boat_id: str, user_id: str, date_iso: str, memo: str, amount_cents: int, from_user: str, to_user: str) -> str:
+        _check_date(date_iso)
+        memo = _optional_text(memo, 200)
+        if not isinstance(amount_cents, int) or amount_cents <= 0:
+            raise StoreError("a settlement must be more than zero")
+        if from_user == to_user:
+            raise StoreError("a settlement needs two different owners")
+        settlement_id = uuid.uuid4().hex
+        with self._connect() as db:
+            _require_boat(db, boat_id)
+            owners = {uid for uid, _ in _owners_by_boat(db).get(boat_id, [])}
+            if from_user not in owners or to_user not in owners:
+                raise StoreError("a settlement is only between owners of this boat")
+            _post_ledger(db, boat_id, settlement_id, "settlement", date_iso, memo or "Settlement",
+                         [ledger.settlement_entry(amount_cents, from_user, to_user)])
+        return settlement_id
+
+    def ledger_lines(self, boat_id: str) -> List[Dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute("SELECT * FROM ledger_lines WHERE boat_id = ? ORDER BY date, source_id, entry_no, id", (boat_id,)).fetchall()
+        return [dict(r) for r in rows]
 
 
 _BOAT_SELECT = """SELECT b.id, b.name, b.home_port, b.description, b.timezone, b.status, b.created_by, b.created_at,
@@ -935,6 +980,35 @@ def _clean_url(value: Any) -> str:
     if not (url.startswith("https://") or url.startswith("http://")) or len(url.split("://", 1)[1]) == 0:
         raise StoreError("a link must start with https:// or http://")
     return url
+
+
+def _owners_by_boat(db: sqlite3.Connection) -> Dict[str, List[Tuple[str, float]]]:
+    out: Dict[str, List[Tuple[str, float]]] = {}
+    for row in db.execute("SELECT boat_id, user_id, share_percent FROM memberships WHERE role = 'owner' ORDER BY boat_id, user_id"):
+        out.setdefault(row["boat_id"], []).append((row["user_id"], float(row["share_percent"])))
+    return out
+
+
+def _post_ledger(db: sqlite3.Connection, boat_id: str, source_id: str, kind: str, date_iso: str, memo: str, entries: List[Dict]) -> None:
+    for entry_no, entry in enumerate(entries, start=1):
+        for line in entry["lines"]:
+            db.execute("INSERT INTO ledger_lines (boat_id, source_id, kind, entry_no, date, memo, account, debit_cents, credit_cents) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (boat_id, source_id, kind, entry_no, date_iso, memo or entry["memo"], line["account"],
+                        line["debit_cents"], line["credit_cents"]))
+
+
+def _backfill_ledger(db: sqlite3.Connection) -> None:
+    """Post every existing cost that is not yet in the ledger. A cost is split among the boat's owners as they stand now,
+    which is how the balances were always worked out. A cost paid by someone who is no longer an owner is not posted."""
+    owners = _owners_by_boat(db)
+    posted = {r[0] for r in db.execute("SELECT DISTINCT source_id FROM ledger_lines WHERE kind = 'cost'")}
+    for row in db.execute("SELECT id, boat_id, date, description, category, amount_cents, paid_by FROM cost_entries").fetchall():
+        boat_owners = owners.get(row["boat_id"], [])
+        if row["id"] in posted or not any(uid == row["paid_by"] for uid, _ in boat_owners):
+            continue
+        entries = ledger.cost_entries(row["amount_cents"], row["category"], row["paid_by"], boat_owners)
+        _post_ledger(db, row["boat_id"], row["id"], "cost", row["date"], row["description"], entries)
 
 
 def _require_boat(db: sqlite3.Connection, boat_id: str) -> None:

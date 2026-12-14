@@ -10,6 +10,8 @@ import { ShareDialog } from "./ShareDialog";
 import { Workspace } from "./Workspace";
 import { standing } from "./Landing";
 
+const OPERATING_AGREEMENT_URL = "https://docs.google.com/document/d/1nsGGHoEBN2w2r5cgJmN5WQtwhHlG1qg7KkmuxYsAT7A/edit";
+
 const pct = (n: number) => `${Math.round(n * 1e6) / 1e6}%`;
 
 function when(epochSeconds: number): string {
@@ -147,6 +149,11 @@ export function BoatPage() {
               {boat.home_port} · {boat.timezone.replace(/_/g, " ")} · {boat.owner_count} owner{boat.owner_count === 1 ? "" : "s"}, {boat.crew_count} crew
             </p>
             {boat.description && <p>{boat.description}</p>}
+            {member && (
+              <p>
+                <a href={OPERATING_AGREEMENT_URL} target="_blank" rel="noopener noreferrer">Operating Agreement – SV Scooter, LLC</a>
+              </p>
+            )}
           </div>
         </div>
         <div className="head-actions">
