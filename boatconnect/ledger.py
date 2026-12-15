@@ -38,6 +38,7 @@ def expense_name(key: str) -> str:
 
 
 ALLOCATED = "allocated:costs"
+COMPANY_BANK = "bank:company"
 
 
 def capital_key(user_id: str) -> str:
@@ -66,6 +67,21 @@ def cost_entries(amount_cents: int, category: str, paid_by: str, owners: Sequenc
     return [{"memo": "paid by owner", "lines": paid}, {"memo": "shared among owners", "lines": allocation}]
 
 
+def company_cost_entries(amount_cents: int, category: str) -> List[Dict]:
+    """A cost paid from the company bank account: the expense is debited and the bank credited. No owner carries it."""
+    if amount_cents <= 0:
+        raise ValueError("a cost must be more than zero")
+    return [{"memo": "paid from company account",
+             "lines": [line(expense_key(category), debit=amount_cents), line(COMPANY_BANK, credit=amount_cents)]}]
+
+
+def contribution_entry(amount_cents: int, member: str) -> Dict:
+    """A member pays into the company bank account: the bank is debited and the member's capital credited."""
+    if amount_cents <= 0:
+        raise ValueError("a payment must be more than zero")
+    return {"memo": "paid into company account", "lines": [line(COMPANY_BANK, debit=amount_cents), line(capital_key(member), credit=amount_cents)]}
+
+
 def settlement_entry(amount_cents: int, from_user: str, to_user: str) -> Dict:
     """One member pays another: the receiver's capital is debited, the payer's credited."""
     if amount_cents <= 0:
@@ -88,7 +104,9 @@ def account_balances(lines: Sequence[Dict], names: Dict[str, str]) -> List[Dict]
         totals[l["account"]] = totals.get(l["account"], 0) + l["debit_cents"] - l["credit_cents"]
     rows = []
     for key, amount in totals.items():
-        if key == ALLOCATED:
+        if key == COMPANY_BANK:
+            label, kind, balance = "Company bank account", "bank", amount
+        elif key == ALLOCATED:
             label, kind, balance = "Costs allocated to owners", "allocation", amount
         elif key.startswith("capital:"):
             user_id = key.split(":", 1)[1]
@@ -101,7 +119,7 @@ def account_balances(lines: Sequence[Dict], names: Dict[str, str]) -> List[Dict]
             kind = "expense"
             balance = amount    # what has been spent in the category
         rows.append({"account": key, "name": label, "kind": kind, "balance_cents": balance})
-    return sorted(rows, key=lambda r: ({"expense": 0, "allocation": 1, "capital": 2}[r["kind"]], r["name"].lower()))
+    return sorted(rows, key=lambda r: ({"expense": 0, "allocation": 1, "bank": 2, "capital": 3}[r["kind"]], r["name"].lower()))
 
 
 def capital_balances(lines: Sequence[Dict], names: Dict[str, str]) -> List[Dict]:
