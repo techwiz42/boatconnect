@@ -323,6 +323,29 @@ h3 {
   margin-top: 0.25rem;
 }
 
+/* Field width follows the length of what the field holds: the maximum length the form sets, or the kind of input.
+   Long text (textareas, and fields allowing 300 characters or more) keeps the full width. */
+.form input:not([type="radio"]):not([type="checkbox"]):not([type="file"]),
+.form select {
+  width: 100%;
+  max-width: 24ch;
+}
+.form input:not([type]):not([maxlength]) { max-width: 24ch; }
+.form input[maxlength="40"] { max-width: 16ch; }
+.form input[maxlength="60"] { max-width: 24ch; }
+.form input[maxlength="80"] { max-width: 30ch; }
+.form input[maxlength="100"] { max-width: 32ch; }
+.form input[maxlength="120"] { max-width: 36ch; }
+.form input[maxlength="200"] { max-width: 44ch; }
+.form input[maxlength="300"], .form input[maxlength="500"], .form input[maxlength="1000"], .form input[maxlength="2000"] { max-width: 100%; }
+.form input[type="date"] { max-width: 14ch; }
+.form input[type="number"], .form input[inputmode="decimal"] { max-width: 12ch; }
+.form input[type="tel"] { max-width: 18ch; }
+.form input[type="email"] { max-width: 30ch; }
+.form input[type="password"] { max-width: 24ch; }
+.form select { max-width: 28ch; }
+.form textarea { width: 100%; }
+
 input,
 textarea,
 select {

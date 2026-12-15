@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import ledger
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 NAME_CHARS = 60
 BOAT_NAME_CHARS = 80
@@ -205,6 +205,11 @@ CREATE INDEX ledger_source ON ledger_lines(source_id);
 """
 
 
+MIGRATE_9_TO_10 = """
+ALTER TABLE boats ADD COLUMN legal_owner TEXT NOT NULL DEFAULT '';
+"""
+
+
 class StoreError(Exception):
     """A request the store refuses (a duplicate email, an overlapping booking). The message is safe to show the user."""
 
@@ -224,8 +229,9 @@ class Store:
                 db.executescript(MIGRATE_6_TO_7)
                 db.executescript(MIGRATE_7_TO_8)
                 db.executescript(MIGRATE_8_TO_9)
+                db.executescript(MIGRATE_9_TO_10)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            elif version in (1, 2, 3, 4, 5, 6, 7, 8):
+            elif version in (1, 2, 3, 4, 5, 6, 7, 8, 9):
                 if version == 1:
                     db.executescript(MIGRATE_1_TO_2)
                 if version in (1, 2):
@@ -240,7 +246,9 @@ class Store:
                     db.executescript(MIGRATE_6_TO_7)
                 if version < 8:
                     db.executescript(MIGRATE_7_TO_8)
-                db.executescript(MIGRATE_8_TO_9)
+                if version < 9:
+                    db.executescript(MIGRATE_8_TO_9)
+                db.executescript(MIGRATE_9_TO_10)
                 _backfill_ledger(db)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             elif version != SCHEMA_VERSION:
@@ -409,21 +417,23 @@ class Store:
 
     # ---- boats ------------------------------------------------------------------------------------------------------------------------------------------------
 
-    def create_boat(self, user_id: str, name: str, home_port: str, description: str, timezone: str, share_percent: float) -> str:
+    def create_boat(self, user_id: str, name: str, home_port: str, description: str, timezone: str, share_percent: float, legal_owner: str = "") -> str:
         """A new boat waits for the administrator's approval; its creator is its first owner, with the share they say they hold."""
         _check_share(share_percent)
         boat_id, now = uuid.uuid4().hex, time.time()
         with self._connect() as db:
-            db.execute("INSERT INTO boats (id, name, home_port, description, timezone, status, created_by, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
-                       (boat_id, name, home_port, description, timezone, user_id, now))
+            db.execute("INSERT INTO boats (id, name, home_port, description, timezone, legal_owner, status, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                       (boat_id, name, home_port, description, timezone, _optional_text(legal_owner, 120), user_id, now))
             db.execute("INSERT INTO memberships (boat_id, user_id, role, share_percent, created_at) VALUES (?, ?, 'owner', ?, ?)", (boat_id, user_id, share_percent, now))
             _log_share(db, boat_id, user_id, None, share_percent, now)
         return boat_id
 
-    def update_boat(self, boat_id: str, name: str, home_port: str, description: str, timezone: str) -> None:
-        """Change a boat's details. Its bookings keep the moment they are at (UTC); a new time zone only changes the days and hours they are shown on."""
+    def update_boat(self, boat_id: str, name: str, home_port: str, description: str, timezone: str, legal_owner: str = "") -> None:
+        """Change a boat's details. Its bookings keep the moment they are at (UTC); a new time zone only changes the days and hours they are shown on.
+        The legal owner is whoever holds title: a company, or a person."""
         with self._connect() as db:
-            changed = db.execute("UPDATE boats SET name = ?, home_port = ?, description = ?, timezone = ? WHERE id = ?", (name, home_port, description, timezone, boat_id)).rowcount
+            changed = db.execute("UPDATE boats SET name = ?, home_port = ?, description = ?, timezone = ?, legal_owner = ? WHERE id = ?",
+                                 (name, home_port, description, timezone, legal_owner, boat_id)).rowcount
         if not changed:
             raise StoreError("no such boat")
 
@@ -963,7 +973,10 @@ class Store:
                     raise StoreError("set up the company bank account before recording a cost it pays")
                 db.execute("INSERT INTO cost_entries (id, boat_id, date, description, category, amount_cents, paid_by, paid_by_company, created_by, created_at) "
                            "VALUES (?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)", (cost_id, boat_id, date_iso, description, category, amount_cents, user_id, time.time()))
-                _post_ledger(db, boat_id, cost_id, "cost", date_iso, description, ledger.company_cost_entries(amount_cents, category))
+                owners = _owners_by_boat(db).get(boat_id, [])
+                if not owners:
+                    raise StoreError("a boat needs an owner before its costs can be shared")
+                _post_ledger(db, boat_id, cost_id, "cost", date_iso, description, ledger.company_cost_entries(amount_cents, category, owners))
                 return cost_id
             owners = _owners_by_boat(db).get(boat_id, [])
             if not any(uid == paid_by for uid, _ in owners):
@@ -987,6 +1000,20 @@ class Store:
         with self._connect() as db:
             row = db.execute("SELECT label FROM company_accounts WHERE boat_id = ?", (boat_id,)).fetchone()
         return row["label"] if row else None
+
+    def add_boat_value(self, boat_id: str, user_id: str, date_iso: str, memo: str, amount_cents: int, member: str) -> str:
+        _check_date(date_iso)
+        memo = _optional_text(memo, 200)
+        if not isinstance(amount_cents, int) or amount_cents <= 0:
+            raise StoreError("the boat's value must be more than zero")
+        value_id = uuid.uuid4().hex
+        with self._connect() as db:
+            _require_boat(db, boat_id)
+            if not any(uid == member for uid, _ in _owners_by_boat(db).get(boat_id, [])):
+                raise StoreError("the boat is contributed by an owner of this boat")
+            _post_ledger(db, boat_id, value_id, "contribution", date_iso, memo or "Boat contributed to the company",
+                         [ledger.boat_entry(amount_cents, member)])
+        return value_id
 
     def add_contribution(self, boat_id: str, user_id: str, date_iso: str, memo: str, amount_cents: int, member: str) -> str:
         _check_date(date_iso)
@@ -1034,7 +1061,7 @@ class Store:
         return [dict(r) for r in rows]
 
 
-_BOAT_SELECT = """SELECT b.id, b.name, b.home_port, b.description, b.timezone, b.status, b.created_by, b.created_at,
+_BOAT_SELECT = """SELECT b.id, b.name, b.home_port, b.description, b.timezone, b.legal_owner, b.status, b.created_by, b.created_at,
   (SELECT COUNT(*) FROM memberships m WHERE m.boat_id = b.id AND m.role = 'owner') AS owner_count,
   (SELECT COUNT(*) FROM memberships m WHERE m.boat_id = b.id AND m.role = 'crew') AS crew_count,
   (SELECT COALESCE(SUM(share_percent), 0) FROM memberships m WHERE m.boat_id = b.id AND m.role = 'owner') AS owner_share_total,

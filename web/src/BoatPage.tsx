@@ -148,6 +148,7 @@ export function BoatPage() {
             <p className="hint">
               {boat.home_port} · {boat.timezone.replace(/_/g, " ")} · {boat.owner_count} owner{boat.owner_count === 1 ? "" : "s"}, {boat.crew_count} crew
             </p>
+            {boat.legal_owner && <p className="hint">Legal owner: {boat.legal_owner}</p>}
             {boat.description && <p>{boat.description}</p>}
             {member && (
               <p>

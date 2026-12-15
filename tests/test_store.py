@@ -8,7 +8,7 @@ from .conftest import DAY, HOUR, T0
 def downgrade(path, version):
     """Turn a database made by the current code back into the one an older version of the program would have left, by undoing each later migration."""
     import sqlite3
-    undo = {8: ["DROP TABLE company_accounts"], 7: ["DROP TABLE ledger_lines"], 6: ["DROP TABLE inventory_links", "DROP TABLE inventory_items", "DROP TABLE checklist_run_items", "DROP TABLE checklist_runs",
+    undo = {9: ["ALTER TABLE boats DROP COLUMN legal_owner"], 8: ["DROP TABLE company_accounts"], 7: ["DROP TABLE ledger_lines"], 6: ["DROP TABLE inventory_links", "DROP TABLE inventory_items", "DROP TABLE checklist_run_items", "DROP TABLE checklist_runs",
                 "DROP TABLE checklist_template_items", "DROP TABLE checklist_templates", "DROP TABLE engine_hour_readings",
                 "DROP TABLE maintenance_entries", "DROP TABLE maintenance_schedules", "DROP TABLE boat_gallery", "DROP TABLE cost_entries"],
             1: ["DROP TABLE share_history"],
@@ -17,7 +17,7 @@ def downgrade(path, version):
             4: ["DROP TABLE password_resets", "ALTER TABLE users DROP COLUMN email_trips", "ALTER TABLE users DROP COLUMN mail_token"],
             5: ["ALTER TABLE users DROP COLUMN phone"]}
     with sqlite3.connect(path) as db:
-        for step in range(8, version - 1, -1):
+        for step in range(9, version - 1, -1):
             for statement in undo[step]:
                 db.execute(statement)
         db.execute(f"PRAGMA user_version = {version}")
@@ -447,3 +447,13 @@ def test_a_database_from_before_the_ledger_is_upgraded_and_its_costs_are_posted(
     assert sum(l["debit_cents"] for l in lines) == sum(l["credit_cents"] for l in lines) == 24000
     upgraded.delete_cost(upgraded.list_costs(b)[0]["id"], b)
     assert upgraded.ledger_lines(b) == []
+
+
+def test_a_boat_has_a_legal_owner_which_may_be_a_company_or_a_person(store):
+    owner = user(store, 1)
+    company = store.create_boat(owner, "Scooter", "San Pedro", "", "UTC", 100, "SV Scooter, LLC")
+    person = store.create_boat(owner, "Bella", "Marina", "", "UTC", 100)
+    assert store.get_boat(company)["legal_owner"] == "SV Scooter, LLC"
+    assert store.get_boat(person)["legal_owner"] == ""
+    store.update_boat(person, "Bella", "Marina", "", "UTC", "Peter Sisk")
+    assert store.get_boat(person)["legal_owner"] == "Peter Sisk"

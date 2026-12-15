@@ -8,6 +8,7 @@ import { zones } from "./zones";
 export function EditBoat({ boat, onClose, onSaved, onPhotoChanged }: { boat: Boat; onClose: () => void; onSaved: () => void; onPhotoChanged: () => void }) {
   const [name, setName] = useState(boat.name);
   const [port, setPort] = useState(boat.home_port);
+  const [legalOwner, setLegalOwner] = useState(boat.legal_owner);
   const [description, setDescription] = useState(boat.description);
   const [timezone, setTimezone] = useState(boat.timezone);
   const [error, setError] = useState("");
@@ -47,7 +48,7 @@ export function EditBoat({ boat, onClose, onSaved, onPhotoChanged }: { boat: Boa
     setBusy(true);
     setError("");
     try {
-      await api.editBoat(boat.id, { name, home_port: port, description, timezone });
+      await api.editBoat(boat.id, { name, home_port: port, description, timezone, legal_owner: legalOwner });
       onSaved();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "something went wrong");
@@ -85,6 +86,10 @@ export function EditBoat({ boat, onClose, onSaved, onPhotoChanged }: { boat: Boa
         <label>
           Home port
           <input value={port} onChange={(e) => setPort(e.target.value)} maxLength={80} required />
+        </label>
+        <label>
+          Legal owner <span className="hint">(who holds title: a company or a person)</span>
+          <input value={legalOwner} onChange={(e) => setLegalOwner(e.target.value)} maxLength={120} placeholder="SV Scooter, LLC" />
         </label>
         <label>
           About the boat <span className="hint">(optional)</span>
