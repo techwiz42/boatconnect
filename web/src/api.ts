@@ -241,14 +241,15 @@ export interface CostEntry {
   description: string;
   category: string;
   amount_cents: number;
-  paid_by: string;
+  paid_by: string | null;
+  paid_by_company: number;
   paid_by_name: string;
 }
 
 export interface LedgerAccount {
   account: string;
   name: string;
-  kind: "expense" | "allocation";
+  kind: "expense" | "allocation" | "bank";
   balance_cents: number;
 }
 
@@ -266,6 +267,8 @@ export interface LedgerReport {
   accounts: LedgerAccount[];
   capital: Balance[];
   journal: JournalEntry[];
+  company_account: string | null;
+  bank_balance_cents: number;
 }
 
 export interface Balance {
@@ -324,8 +327,11 @@ export const api = {
     call<{ id: string }>("POST", `/api/boats/${boatId}/gallery?caption=${encodeURIComponent(caption)}`, undefined, picture),
   editCaption: (boatId: string, photoId: string, caption: string) => call<{ ok: boolean }>("PUT", `/api/boats/${boatId}/gallery/${photoId}`, { caption }),
   removePhoto: (boatId: string, photoId: string) => call<{ ok: boolean }>("DELETE", `/api/boats/${boatId}/gallery/${photoId}`),
-  costs: (boatId: string) => call<{ costs: CostEntry[]; balances: Balance[] }>("GET", `/api/boats/${boatId}/costs`),
-  addCost: (boatId: string, c: { date: string; description: string; category: string; amount_cents: number; paid_by: string }) =>
+  costs: (boatId: string) => call<{ costs: CostEntry[]; balances: Balance[]; company_account: string | null }>("GET", `/api/boats/${boatId}/costs`),
+  setCompanyAccount: (boatId: string, label: string) => call<{ ok: boolean }>("PUT", `/api/boats/${boatId}/company-account`, { label }),
+  addContribution: (boatId: string, c: { date: string; memo: string; amount_cents: number; member: string }) =>
+    call<{ id: string }>("POST", `/api/boats/${boatId}/contributions`, c),
+  addCost: (boatId: string, c: { date: string; description: string; category: string; amount_cents: number; paid_by?: string; paid_by_company?: boolean }) =>
     call<{ id: string }>("POST", `/api/boats/${boatId}/costs`, c),
   removeCost: (boatId: string, costId: string) => call<{ ok: boolean }>("DELETE", `/api/boats/${boatId}/costs/${costId}`),
   ledger: (boatId: string, start: string, end: string) => {

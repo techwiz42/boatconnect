@@ -258,7 +258,19 @@ class CostIn(BaseModel):
     description: str = Field(min_length=1, max_length=200)
     category: str = Field(default="", max_length=60)
     amount_cents: int = Field(gt=0, le=10_000_000_00)
-    paid_by: str = Field(max_length=64)
+    paid_by: Optional[str] = Field(default=None, max_length=64)
+    paid_by_company: bool = False
+
+
+class CompanyAccountIn(BaseModel):
+    label: str = Field(min_length=1, max_length=120)
+
+
+class ContributionIn(BaseModel):
+    date: str = Field(max_length=10)
+    memo: str = Field(default="", max_length=200)
+    amount_cents: int = Field(gt=0, le=10_000_000_00)
+    member: str = Field(max_length=64)
 
 
 class SettlementIn(BaseModel):
@@ -852,7 +864,8 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
         members = await app.state.store.run(app.state.store.members, boat_id)
         names = {m["user_id"]: m["name"] for m in members}
         lines = await app.state.store.run(app.state.store.ledger_lines, boat_id)
-        return {"costs": costs, "balances": ledger.capital_balances(lines, names)}
+        label = await app.state.store.run(app.state.store.company_account, boat_id)
+        return {"costs": costs, "balances": ledger.capital_balances(lines, names), "company_account": label}
 
     def _period(start: Optional[str], end: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
         for value in (start, end):
@@ -873,9 +886,13 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
         members = await app.state.store.run(app.state.store.members, boat_id)
         names = {m["user_id"]: m["name"] for m in members}
         period = ledger.within(lines, start, end)
-        accounts = [r for r in ledger.account_balances(period, names) if r["kind"] != "capital"]
-        capital = ledger.capital_balances(ledger.within(lines, None, end), names)
-        return {"start": start, "end": end, "accounts": accounts, "capital": capital, "journal": ledger.journal(period)}
+        accounts = [r for r in ledger.account_balances(period, names) if r["kind"] in ("expense", "allocation")]
+        as_of_end = ledger.within(lines, None, end)
+        capital = ledger.capital_balances(as_of_end, names)
+        bank = next((r["balance_cents"] for r in ledger.account_balances(as_of_end, names) if r["kind"] == "bank"), 0)
+        label = await app.state.store.run(app.state.store.company_account, boat_id)
+        return {"start": start, "end": end, "accounts": accounts, "capital": capital, "journal": ledger.journal(period),
+                "company_account": label, "bank_balance_cents": bank}
 
     @app.get("/api/boats/{boat_id}/ledger.csv")
     async def export_ledger(boat_id: str, start: Optional[str] = Query(default=None), end: Optional[str] = Query(default=None),
@@ -904,9 +921,23 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
     @app.post("/api/boats/{boat_id}/costs", status_code=201, dependencies=[Depends(same_origin)])
     async def add_cost(boat_id: str, body: CostIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
         await owner_of(boat_id, user, "change the costs")
+        if body.paid_by_company == (body.paid_by is not None):
+            raise HTTPException(status_code=409, detail="a cost is paid either by an owner or from the company account, not both")
         cost_id = await db(app.state.store.add_cost, boat_id, user["id"], body.date, body.description, body.category,
-                           body.amount_cents, body.paid_by)
+                           body.amount_cents, body.paid_by, body.paid_by_company)
         return {"id": cost_id}
+
+    @app.put("/api/boats/{boat_id}/company-account", dependencies=[Depends(same_origin)])
+    async def set_company_account(boat_id: str, body: CompanyAccountIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
+        await owner_of(boat_id, user, "set up the company bank account")
+        await db(app.state.store.set_company_account, boat_id, user["id"], body.label)
+        return {"ok": True}
+
+    @app.post("/api/boats/{boat_id}/contributions", status_code=201, dependencies=[Depends(same_origin)])
+    async def add_contribution(boat_id: str, body: ContributionIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
+        await owner_of(boat_id, user, "record a payment into the company")
+        contribution_id = await db(app.state.store.add_contribution, boat_id, user["id"], body.date, body.memo, body.amount_cents, body.member)
+        return {"id": contribution_id}
 
     @app.delete("/api/boats/{boat_id}/costs/{cost_id}", dependencies=[Depends(same_origin)])
     async def remove_cost(boat_id: str, cost_id: str, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:

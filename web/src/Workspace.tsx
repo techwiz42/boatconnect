@@ -397,6 +397,35 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
   const [error, setError] = useState("");
   const [settle, setSettle] = useState({ date: today(), memo: "", amount: "", from_user: owners[0]?.user_id ?? "", to_user: owners[1]?.user_id ?? owners[0]?.user_id ?? "" });
   const [notice, setNotice] = useState("");
+  const [companyLabel, setCompanyLabel] = useState("");
+  const [payment, setPayment] = useState({ date: today(), memo: "", amount: "", member: owners[0]?.user_id ?? "" });
+
+  async function saveCompanyAccount(e: FormEvent) {
+    e.preventDefault();
+    setError("");
+    try {
+      await api.setCompanyAccount(boatId, companyLabel.trim());
+      setCompanyLabel("");
+      setNotice("Company account saved.");
+      await load();
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  async function recordPayment(e: FormEvent) {
+    e.preventDefault();
+    setError("");
+    setNotice("");
+    try {
+      await api.addContribution(boatId, { date: payment.date, memo: payment.memo.trim(), amount_cents: toCents(payment.amount) ?? 0, member: payment.member });
+      setPayment({ ...payment, memo: "", amount: "" });
+      setNotice("Payment into the company recorded.");
+      await load();
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
 
   async function load(e?: FormEvent) {
     e?.preventDefault();
@@ -430,6 +459,18 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
   return (
     <div className="stack">
       <h3>Ledger</h3>
+      <h4>Company bank account</h4>
+      {report?.company_account ? (
+        <p>{report.company_account}: <strong>{money(report.bank_balance_cents)}</strong></p>
+      ) : (
+        <p className="hint">Not set up yet. Enter the account name with its last four digits only.</p>
+      )}
+      <form className="form" onSubmit={saveCompanyAccount}>
+        <label>Account name, last four digits
+          <input required maxLength={120} placeholder="SV Scooter, LLC operating - ending 1234" value={companyLabel} onChange={(e) => setCompanyLabel(e.target.value)} />
+        </label>
+        <button type="submit" className="button">Save company account</button>
+      </form>
       <form className="form" onSubmit={load}>
         <label>From<input type="date" value={start} onChange={(e) => setStart(e.target.value)} /></label>
         <label>To<input type="date" value={end} onChange={(e) => setEnd(e.target.value)} /></label>
@@ -464,6 +505,19 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
           </ul>
         </>
       )}
+      <form className="form" onSubmit={recordPayment}>
+        <h4>Record a payment into the company</h4>
+        <p className="hint">An owner pays money into the company account. It is owed back to that owner.</p>
+        <label>Date<input type="date" required value={payment.date} onChange={(e) => setPayment({ ...payment, date: e.target.value })} /></label>
+        <label>Note<input maxLength={200} value={payment.memo} onChange={(e) => setPayment({ ...payment, memo: e.target.value })} /></label>
+        <label>Amount (dollars)<input required inputMode="decimal" value={payment.amount} onChange={(e) => setPayment({ ...payment, amount: e.target.value })} /></label>
+        <label>Owner
+          <select value={payment.member} onChange={(e) => setPayment({ ...payment, member: e.target.value })}>
+            {owners.map((m) => <option key={m.user_id} value={m.user_id}>{m.name}</option>)}
+          </select>
+        </label>
+        <button type="submit" className="button">Record payment</button>
+      </form>
       <form className="form" onSubmit={record}>
         <h4>Record a settlement</h4>
         <p className="hint">One owner pays another. Use it when money changes hands to square up.</p>
@@ -487,8 +541,10 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
   );
 }
 
+const COMPANY = "__company__";
+
 function Costs({ boatId, isOwner, members }: { boatId: string; isOwner: boolean; members: { user_id: string; name: string; role: string }[] }) {
-  const data = useLoad<{ costs: CostEntry[]; balances: Balance[] }>(() => api.costs(boatId), [boatId]);
+  const data = useLoad<{ costs: CostEntry[]; balances: Balance[]; company_account: string | null }>(() => api.costs(boatId), [boatId]);
   const owners = members.filter((m) => m.role === "owner");
   const [error, setError] = useState("");
   const [form, setForm] = useState({ date: today(), description: "", category: "", amount: "", paid_by: owners[0]?.user_id ?? "" });
@@ -497,7 +553,8 @@ function Costs({ boatId, isOwner, members }: { boatId: string; isOwner: boolean;
     e.preventDefault();
     setError("");
     try {
-      await api.addCost(boatId, { date: form.date, description: form.description.trim(), category: form.category.trim(), amount_cents: toCents(form.amount) ?? 0, paid_by: form.paid_by });
+      const payer = form.paid_by === COMPANY ? { paid_by_company: true } : { paid_by: form.paid_by };
+      await api.addCost(boatId, { date: form.date, description: form.description.trim(), category: form.category.trim(), amount_cents: toCents(form.amount) ?? 0, ...payer });
       setForm({ ...form, description: "", category: "", amount: "" });
       data.reload();
     } catch (err) {
@@ -541,7 +598,8 @@ function Costs({ boatId, isOwner, members }: { boatId: string; isOwner: boolean;
           <label>Amount (dollars)<input required inputMode="decimal" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} /></label>
           <label>Paid by
             <select value={form.paid_by} onChange={(e) => setForm({ ...form, paid_by: e.target.value })}>
-              {members.map((m) => <option key={m.user_id} value={m.user_id}>{m.name}</option>)}
+              {members.filter((m) => m.role === "owner").map((m) => <option key={m.user_id} value={m.user_id}>{m.name}</option>)}
+              {data.data?.company_account && <option value={COMPANY}>Company account ({data.data.company_account})</option>}
             </select>
           </label>
           <button type="submit" className="button">Add cost</button>

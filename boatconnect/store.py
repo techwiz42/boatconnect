@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -19,7 +20,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import ledger
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 NAME_CHARS = 60
 BOAT_NAME_CHARS = 80
@@ -170,6 +171,40 @@ CREATE INDEX ledger_source ON ledger_lines(source_id);
 """
 
 
+MIGRATE_8_TO_9 = """
+CREATE TABLE company_accounts (
+  boat_id TEXT PRIMARY KEY REFERENCES boats(id) ON DELETE CASCADE, label TEXT NOT NULL,
+  updated_by TEXT NOT NULL REFERENCES users(id), updated_at REAL NOT NULL);
+DROP INDEX costs_boat;
+ALTER TABLE cost_entries RENAME TO cost_entries_old;
+CREATE TABLE cost_entries (
+  id TEXT PRIMARY KEY, boat_id TEXT NOT NULL REFERENCES boats(id) ON DELETE CASCADE, date TEXT NOT NULL, description TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '', amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  paid_by TEXT REFERENCES users(id), paid_by_company INTEGER NOT NULL DEFAULT 0 CHECK (paid_by_company IN (0, 1)),
+  created_by TEXT NOT NULL REFERENCES users(id), created_at REAL NOT NULL,
+  CHECK ((paid_by IS NOT NULL) <> (paid_by_company = 1)));
+INSERT INTO cost_entries (id, boat_id, date, description, category, amount_cents, paid_by, created_by, created_at)
+  SELECT id, boat_id, date, description, category, amount_cents, paid_by, created_by, created_at FROM cost_entries_old;
+DROP TABLE cost_entries_old;
+CREATE INDEX costs_boat ON cost_entries(boat_id, date);
+DROP INDEX ledger_boat;
+DROP INDEX ledger_source;
+ALTER TABLE ledger_lines RENAME TO ledger_lines_old;
+CREATE TABLE ledger_lines (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  boat_id TEXT NOT NULL REFERENCES boats(id) ON DELETE CASCADE,
+  source_id TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('cost', 'settlement', 'contribution')),
+  entry_no INTEGER NOT NULL, date TEXT NOT NULL, memo TEXT NOT NULL DEFAULT '', account TEXT NOT NULL,
+  debit_cents INTEGER NOT NULL DEFAULT 0 CHECK (debit_cents >= 0),
+  credit_cents INTEGER NOT NULL DEFAULT 0 CHECK (credit_cents >= 0),
+  CHECK ((debit_cents > 0) <> (credit_cents > 0)));
+INSERT INTO ledger_lines SELECT * FROM ledger_lines_old;
+DROP TABLE ledger_lines_old;
+CREATE INDEX ledger_boat ON ledger_lines(boat_id, date, id);
+CREATE INDEX ledger_source ON ledger_lines(source_id);
+"""
+
+
 class StoreError(Exception):
     """A request the store refuses (a duplicate email, an overlapping booking). The message is safe to show the user."""
 
@@ -188,8 +223,9 @@ class Store:
                 db.executescript(SCHEMA)
                 db.executescript(MIGRATE_6_TO_7)
                 db.executescript(MIGRATE_7_TO_8)
+                db.executescript(MIGRATE_8_TO_9)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            elif version in (1, 2, 3, 4, 5, 6, 7):
+            elif version in (1, 2, 3, 4, 5, 6, 7, 8):
                 if version == 1:
                     db.executescript(MIGRATE_1_TO_2)
                 if version in (1, 2):
@@ -202,7 +238,9 @@ class Store:
                     db.executescript(MIGRATE_5_TO_6)
                 if version < 7:
                     db.executescript(MIGRATE_6_TO_7)
-                db.executescript(MIGRATE_7_TO_8)
+                if version < 8:
+                    db.executescript(MIGRATE_7_TO_8)
+                db.executescript(MIGRATE_8_TO_9)
                 _backfill_ledger(db)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             elif version != SCHEMA_VERSION:
@@ -905,11 +943,13 @@ class Store:
 
     def list_costs(self, boat_id: str) -> List[Dict[str, Any]]:
         with self._connect() as db:
-            rows = db.execute("SELECT c.*, u.name AS paid_by_name FROM cost_entries c JOIN users u ON u.id = c.paid_by "
+            rows = db.execute("SELECT c.*, CASE WHEN c.paid_by_company = 1 THEN 'Company account' ELSE u.name END AS paid_by_name "
+                              "FROM cost_entries c LEFT JOIN users u ON u.id = c.paid_by "
                               "WHERE c.boat_id = ? ORDER BY c.date DESC, c.created_at DESC", (boat_id,)).fetchall()
         return [dict(r) for r in rows]
 
-    def add_cost(self, boat_id: str, user_id: str, date_iso: str, description: str, category: str, amount_cents: int, paid_by: str) -> str:
+    def add_cost(self, boat_id: str, user_id: str, date_iso: str, description: str, category: str, amount_cents: int,
+                 paid_by: Optional[str], paid_by_company: bool = False) -> str:
         _check_date(date_iso)
         description = _required_text(description, "a cost needs a description", 200)
         category = _optional_text(category, 60)
@@ -918,13 +958,51 @@ class Store:
         cost_id = uuid.uuid4().hex
         with self._connect() as db:
             _require_boat(db, boat_id)
+            if paid_by_company:
+                if not db.execute("SELECT 1 FROM company_accounts WHERE boat_id = ?", (boat_id,)).fetchone():
+                    raise StoreError("set up the company bank account before recording a cost it pays")
+                db.execute("INSERT INTO cost_entries (id, boat_id, date, description, category, amount_cents, paid_by, paid_by_company, created_by, created_at) "
+                           "VALUES (?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)", (cost_id, boat_id, date_iso, description, category, amount_cents, user_id, time.time()))
+                _post_ledger(db, boat_id, cost_id, "cost", date_iso, description, ledger.company_cost_entries(amount_cents, category))
+                return cost_id
             owners = _owners_by_boat(db).get(boat_id, [])
             if not any(uid == paid_by for uid, _ in owners):
                 raise StoreError("the person who paid must be an owner of this boat; crew do not share costs")
-            db.execute("INSERT INTO cost_entries (id, boat_id, date, description, category, amount_cents, paid_by, created_by, created_at) "
-                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (cost_id, boat_id, date_iso, description, category, amount_cents, paid_by, user_id, time.time()))
+            db.execute("INSERT INTO cost_entries (id, boat_id, date, description, category, amount_cents, paid_by, paid_by_company, created_by, created_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)", (cost_id, boat_id, date_iso, description, category, amount_cents, paid_by, user_id, time.time()))
             _post_ledger(db, boat_id, cost_id, "cost", date_iso, description, ledger.cost_entries(amount_cents, category, paid_by, owners))
         return cost_id
+
+    def set_company_account(self, boat_id: str, user_id: str, label: str) -> None:
+        label = _required_text(label, "the company account needs a name", 120)
+        if re.search(r"\d{5,}", label):
+            raise StoreError("enter the account name and only its last four digits, never the full account number")
+        with self._connect() as db:
+            _require_boat(db, boat_id)
+            db.execute("INSERT INTO company_accounts (boat_id, label, updated_by, updated_at) VALUES (?, ?, ?, ?) "
+                       "ON CONFLICT(boat_id) DO UPDATE SET label = excluded.label, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+                       (boat_id, label, user_id, time.time()))
+
+    def company_account(self, boat_id: str) -> Optional[str]:
+        with self._connect() as db:
+            row = db.execute("SELECT label FROM company_accounts WHERE boat_id = ?", (boat_id,)).fetchone()
+        return row["label"] if row else None
+
+    def add_contribution(self, boat_id: str, user_id: str, date_iso: str, memo: str, amount_cents: int, member: str) -> str:
+        _check_date(date_iso)
+        memo = _optional_text(memo, 200)
+        if not isinstance(amount_cents, int) or amount_cents <= 0:
+            raise StoreError("a payment into the company must be more than zero")
+        contribution_id = uuid.uuid4().hex
+        with self._connect() as db:
+            _require_boat(db, boat_id)
+            if not db.execute("SELECT 1 FROM company_accounts WHERE boat_id = ?", (boat_id,)).fetchone():
+                raise StoreError("set up the company bank account before recording a payment into it")
+            if not any(uid == member for uid, _ in _owners_by_boat(db).get(boat_id, [])):
+                raise StoreError("a payment into the company is by an owner of this boat")
+            _post_ledger(db, boat_id, contribution_id, "contribution", date_iso, memo or "Paid into company account",
+                         [ledger.contribution_entry(amount_cents, member)])
+        return contribution_id
 
     def delete_cost(self, cost_id: str, boat_id: str) -> None:
         with self._connect() as db:
