@@ -518,8 +518,7 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
           <ul className="list">
             {report.capital.map((c) => (
               <li key={c.user_id}>
-                {c.name}: <strong>{money(c.balance_cents)}</strong>
-                <span className="hint"> {c.balance_cents === 0 ? "· nothing posted yet" : c.balance_cents > 0 ? "· the company owes this capital" : "· carries more than paid in"}</span>
+                {c.name}'s Capital Account: <strong>{money(c.balance_cents)}</strong>
               </li>
             ))}
           </ul>

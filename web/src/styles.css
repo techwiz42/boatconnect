@@ -345,6 +345,9 @@ h3 {
 .form input[type="password"] { max-width: 24ch; }
 .form select { max-width: 28ch; }
 .form textarea { width: 100%; }
+/* Buttons and links are only as wide as their label and padding: forms are columns, and their children stretch by default. */
+.button, button, .link-button { width: auto; }
+.form > .button, .form > button, .form > a, .form > .link-button { align-self: flex-start; }
 
 input,
 textarea,
