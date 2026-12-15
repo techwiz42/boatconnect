@@ -164,12 +164,14 @@ def within(lines: Sequence[Dict], start: Optional[str], end: Optional[str]) -> L
 
 
 def journal(lines: Sequence[Dict]) -> List[Dict]:
-    """The journal: each posted entry with its lines, in date order."""
+    """The journal: each posted entry with its lines, in date order. Each entry says who posted it and when; an adjustment
+    says which entry it reverses and why."""
     entries: Dict[tuple, Dict] = {}
     for l in lines:
         key = (l["date"], l["source_id"], l["entry_no"])
-        entry = entries.setdefault(key, {"date": l["date"], "source_id": l["source_id"], "kind": l["kind"],
-                                         "memo": l["memo"], "lines": []})
+        entry = entries.setdefault(key, {"date": l["date"], "source_id": l["source_id"], "kind": l["kind"], "memo": l["memo"],
+                                         "posted_by": l.get("created_by_name"), "posted_at": l.get("created_at"),
+                                         "adjusts": l.get("adjusts"), "lines": []})
         entry["lines"].append({"account": l["account"], "debit_cents": l["debit_cents"], "credit_cents": l["credit_cents"]})
     return [entries[k] for k in sorted(entries)]
 

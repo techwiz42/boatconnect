@@ -398,6 +398,23 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
   const [settle, setSettle] = useState({ date: today(), memo: "", amount: "", from_user: owners[0]?.user_id ?? "", to_user: owners[1]?.user_id ?? owners[0]?.user_id ?? "" });
   const [notice, setNotice] = useState("");
   const [companyLabel, setCompanyLabel] = useState("");
+
+  async function reverse(sourceId: string) {
+    const reason = window.prompt("Why is this entry being reversed? The reason is kept with the adjustment.");
+    if (!reason || reason.trim().length < 3) {
+      if (reason !== null) setError("Give a reason of at least three characters.");
+      return;
+    }
+    setError("");
+    setNotice("");
+    try {
+      await api.reverseEntry(boatId, sourceId, reason.trim());
+      setNotice("Entry reversed. The original stays in the journal.");
+      await load();
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
   const [boatValue, setBoatValue] = useState({ date: today(), memo: "", amount: "", member: owners[0]?.user_id ?? "" });
 
   async function recordBoatValue(e: FormEvent) {
@@ -525,7 +542,19 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
           <ul className="list">
             {report.journal.map((j) => (
               <li key={`${j.source_id}-${j.lines[0]?.account}-${j.date}-${j.lines[0]?.debit_cents}`}>
+                {j.adjusts && <strong className="error"> ADJUSTMENT </strong>}
                 {j.date} — {j.memo || (j.kind === "settlement" ? "Settlement" : "Cost")}
+                <div className="hint">
+                  {j.posted_by ? `Posted by ${j.posted_by}${j.posted_at ? ` on ${new Date(j.posted_at * 1000).toLocaleDateString()}` : ""}` : "Posted before tracking of who posted each entry"}
+                </div>
+                {j.reversal && (
+                  <div className="error">
+                    Reversed by {j.reversal.reversed_by ?? "someone"}{j.reversal.reversed_at ? ` on ${new Date(j.reversal.reversed_at * 1000).toLocaleDateString()}` : ""}: {j.reversal.reason}
+                  </div>
+                )}
+                {!j.adjusts && !j.reversal && (
+                  <button type="button" className="link-button" onClick={() => void reverse(j.source_id)}>Reverse this entry</button>
+                )}
                 {j.lines.map((l) => (
                   <div key={`${l.account}-${l.debit_cents}-${l.credit_cents}`} className="hint">
                     {l.account} {l.debit_cents > 0 ? `debit ${money(l.debit_cents)}` : `credit ${money(l.credit_cents)}`}
