@@ -9,6 +9,7 @@ export function NewBoat() {
   const navigate = useNavigate();
   const [name, setName] = useState("");
   const [port, setPort] = useState("");
+  const [legalOwner, setLegalOwner] = useState("");
   const [description, setDescription] = useState("");
   const [timezone, setTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
   const [share, setShare] = useState("100");
@@ -22,7 +23,7 @@ export function NewBoat() {
     setBusy(true);
     setError("");
     try {
-      const { id } = await api.addBoat({ name, home_port: port, description, timezone, share_percent: Number(share) });
+      const { id } = await api.addBoat({ name, home_port: port, description, timezone, share_percent: Number(share), legal_owner: legalOwner });
       navigate(`/boats/${id}`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "something went wrong");
@@ -42,6 +43,10 @@ export function NewBoat() {
         <label>
           Home port
           <input value={port} onChange={(e) => setPort(e.target.value)} maxLength={80} required placeholder="Marina del Rey, CA" />
+        </label>
+        <label>
+          Legal owner <span className="hint">(who holds title: a company or a person; leave blank if it is you)</span>
+          <input value={legalOwner} onChange={(e) => setLegalOwner(e.target.value)} maxLength={120} placeholder="SV Scooter, LLC" />
         </label>
         <label>
           About the boat <span className="hint">(optional)</span>

@@ -132,6 +132,7 @@ class BoatEdit(BaseModel):
     home_port: str = Field(min_length=1, max_length=BOAT_NAME_CHARS)
     description: str = Field(default="", max_length=TEXT_CHARS)
     timezone: str = Field(max_length=64)
+    legal_owner: str = Field(default="", max_length=120)     # whoever holds title: a company (SV Scooter, LLC) or a person
 
     _tz = field_validator("timezone")(lambda cls, v: _zone(v))
 
@@ -264,6 +265,13 @@ class CostIn(BaseModel):
 
 class CompanyAccountIn(BaseModel):
     label: str = Field(min_length=1, max_length=120)
+
+
+class BoatValueIn(BaseModel):
+    date: str = Field(max_length=10)
+    memo: str = Field(default="", max_length=200)
+    amount_cents: int = Field(gt=0, le=10_000_000_00)
+    member: str = Field(max_length=64)
 
 
 class ContributionIn(BaseModel):
@@ -604,7 +612,8 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
     @app.post("/api/boats", status_code=201, dependencies=[Depends(same_origin)])
     async def add_boat(body: BoatIn, background: BackgroundTasks, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
         limit(boats_added, user["id"], "boats")
-        boat_id = await db(app.state.store.create_boat, user["id"], body.name, body.home_port, body.description, body.timezone, body.share_percent)
+        boat_id = await db(app.state.store.create_boat, user["id"], body.name, body.home_port, body.description, body.timezone, body.share_percent,
+                           body.legal_owner.strip())
         boats_added.add(user["id"])
         queue(background, [a for a in app.state.admin_emails if a != user["email"]], emails.boat_waiting(body.name, user["name"], app.state.public_url))
         return {"id": boat_id}
@@ -622,7 +631,7 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
     async def edit_boat(boat_id: str, body: BoatEdit, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
         """An owner or the administrator changes the boat's details (even before it is approved). Crew and strangers may not."""
         await owner_of(boat_id, user, "change the boat's details")
-        await db(app.state.store.update_boat, boat_id, body.name, body.home_port, body.description, body.timezone)
+        await db(app.state.store.update_boat, boat_id, body.name, body.home_port, body.description, body.timezone, body.legal_owner.strip())
         return {"ok": True}
 
     @app.post("/api/boats/{boat_id}/messages", dependencies=[Depends(same_origin)])
@@ -888,11 +897,16 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
         period = ledger.within(lines, start, end)
         accounts = [r for r in ledger.account_balances(period, names) if r["kind"] in ("expense", "allocation")]
         as_of_end = ledger.within(lines, None, end)
-        capital = ledger.capital_balances(as_of_end, names)
-        bank = next((r["balance_cents"] for r in ledger.account_balances(as_of_end, names) if r["kind"] == "bank"), 0)
+        # Every owner appears, even with nothing posted yet; crew have no capital account.
+        owners = [m for m in members if m["role"] == "owner"]
+        posted = {c["user_id"]: c["balance_cents"] for c in ledger.capital_balances(as_of_end, names)}
+        capital = sorted(({"user_id": m["user_id"], "name": m["name"], "balance_cents": posted.get(m["user_id"], 0)} for m in owners),
+                         key=lambda row: (-row["balance_cents"], row["name"].lower()))
+        by_kind = {r["name"]: r["balance_cents"] for r in ledger.account_balances(as_of_end, names) if r["kind"] == "bank"}
         label = await app.state.store.run(app.state.store.company_account, boat_id)
         return {"start": start, "end": end, "accounts": accounts, "capital": capital, "journal": ledger.journal(period),
-                "company_account": label, "bank_balance_cents": bank}
+                "company_account": label, "bank_balance_cents": by_kind.get("Company bank account", 0),
+                "boat_value_cents": by_kind.get("Boat", 0), "check": ledger.balance_check(as_of_end)}
 
     @app.get("/api/boats/{boat_id}/ledger.csv")
     async def export_ledger(boat_id: str, start: Optional[str] = Query(default=None), end: Optional[str] = Query(default=None),
@@ -932,6 +946,12 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
         await owner_of(boat_id, user, "set up the company bank account")
         await db(app.state.store.set_company_account, boat_id, user["id"], body.label)
         return {"ok": True}
+
+    @app.post("/api/boats/{boat_id}/boat-value", status_code=201, dependencies=[Depends(same_origin)])
+    async def add_boat_value(boat_id: str, body: BoatValueIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
+        await owner_of(boat_id, user, "record the boat's value")
+        value_id = await db(app.state.store.add_boat_value, boat_id, user["id"], body.date, body.memo, body.amount_cents, body.member)
+        return {"id": value_id}
 
     @app.post("/api/boats/{boat_id}/contributions", status_code=201, dependencies=[Depends(same_origin)])
     async def add_contribution(boat_id: str, body: ContributionIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:

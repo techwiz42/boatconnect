@@ -398,6 +398,21 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
   const [settle, setSettle] = useState({ date: today(), memo: "", amount: "", from_user: owners[0]?.user_id ?? "", to_user: owners[1]?.user_id ?? owners[0]?.user_id ?? "" });
   const [notice, setNotice] = useState("");
   const [companyLabel, setCompanyLabel] = useState("");
+  const [boatValue, setBoatValue] = useState({ date: today(), memo: "", amount: "", member: owners[0]?.user_id ?? "" });
+
+  async function recordBoatValue(e: FormEvent) {
+    e.preventDefault();
+    setError("");
+    setNotice("");
+    try {
+      await api.addBoatValue(boatId, { date: boatValue.date, memo: boatValue.memo.trim(), amount_cents: toCents(boatValue.amount) ?? 0, member: boatValue.member });
+      setBoatValue({ ...boatValue, memo: "", amount: "" });
+      setNotice("Boat value recorded.");
+      await load();
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
   const [payment, setPayment] = useState({ date: today(), memo: "", amount: "", member: owners[0]?.user_id ?? "" });
 
   async function saveCompanyAccount(e: FormEvent) {
@@ -459,10 +474,22 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
   return (
     <div className="stack">
       <h3>Ledger</h3>
+      {report && (
+        <>
+          <h4>Balance check</h4>
+          <p>
+            Bank account and boat: <strong>{money(report.bank_balance_cents + report.boat_value_cents)}</strong>.
+            Owners' capital: <strong>{money(report.check.capital_cents)}</strong>.{" "}
+            {report.check.balanced ? <span>Balanced.</span> : <span className="error">Not balanced: check the entries.</span>}
+          </p>
+          <ul className="list">
+            <li>Boat: <strong>{money(report.boat_value_cents)}</strong></li>
+            <li>{report.company_account ? `Company bank account (${report.company_account})` : "Company bank account"}: <strong>{money(report.bank_balance_cents)}</strong></li>
+          </ul>
+        </>
+      )}
       <h4>Company bank account</h4>
-      {report?.company_account ? (
-        <p>{report.company_account}: <strong>{money(report.bank_balance_cents)}</strong></p>
-      ) : (
+      {report?.company_account ? null : (
         <p className="hint">Not set up yet. Enter the account name with its last four digits only.</p>
       )}
       <form className="form" onSubmit={saveCompanyAccount}>
@@ -485,10 +512,14 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
             {report.accounts.map((a) => <li key={a.account}>{a.name}: <strong>{money(a.balance_cents)}</strong></li>)}
             {report.accounts.length === 0 && <li className="hint">Nothing posted in this period.</li>}
           </ul>
-          <h4>Capital, as of {report.end ?? "today"}</h4>
+          <h4>Owners' capital, as of {report.end ?? "today"}</h4>
           <ul className="list">
-            {report.capital.map((c) => <li key={c.user_id}>{c.name}: {c.balance_cents > 0 ? `is owed ${money(c.balance_cents)}` : `owes ${money(-c.balance_cents)}`}</li>)}
-            {report.capital.length === 0 && <li className="hint">Everyone is square.</li>}
+            {report.capital.map((c) => (
+              <li key={c.user_id}>
+                {c.name}: <strong>{money(c.balance_cents)}</strong>
+                <span className="hint"> {c.balance_cents === 0 ? "· nothing posted yet" : c.balance_cents > 0 ? "· the company owes this capital" : "· carries more than paid in"}</span>
+              </li>
+            ))}
           </ul>
           <h4>Journal</h4>
           <ul className="list">
@@ -505,9 +536,22 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
           </ul>
         </>
       )}
+      <form className="form" onSubmit={recordBoatValue}>
+        <h4>Record the boat's value</h4>
+        <p className="hint">The boat the company holds, as contributed by an owner. It adds to that owner's capital.</p>
+        <label>Date<input type="date" required value={boatValue.date} onChange={(e) => setBoatValue({ ...boatValue, date: e.target.value })} /></label>
+        <label>Note<input maxLength={200} value={boatValue.memo} onChange={(e) => setBoatValue({ ...boatValue, memo: e.target.value })} /></label>
+        <label>Value (dollars)<input required inputMode="decimal" value={boatValue.amount} onChange={(e) => setBoatValue({ ...boatValue, amount: e.target.value })} /></label>
+        <label>Contributed by
+          <select value={boatValue.member} onChange={(e) => setBoatValue({ ...boatValue, member: e.target.value })}>
+            {owners.map((m) => <option key={m.user_id} value={m.user_id}>{m.name}</option>)}
+          </select>
+        </label>
+        <button type="submit" className="button">Record boat value</button>
+      </form>
       <form className="form" onSubmit={recordPayment}>
         <h4>Record a payment into the company</h4>
-        <p className="hint">An owner pays money into the company account. It is owed back to that owner.</p>
+        <p className="hint">An owner's dues or other payment into the company account. It adds to that owner's capital.</p>
         <label>Date<input type="date" required value={payment.date} onChange={(e) => setPayment({ ...payment, date: e.target.value })} /></label>
         <label>Note<input maxLength={200} value={payment.memo} onChange={(e) => setPayment({ ...payment, memo: e.target.value })} /></label>
         <label>Amount (dollars)<input required inputMode="decimal" value={payment.amount} onChange={(e) => setPayment({ ...payment, amount: e.target.value })} /></label>

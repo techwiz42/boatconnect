@@ -43,6 +43,7 @@ export interface Boat {
   home_port: string;
   description: string;
   timezone: string;
+  legal_owner: string;
   status: "pending" | "approved" | "rejected";
   owner_count: number;
   crew_count: number;
@@ -269,6 +270,8 @@ export interface LedgerReport {
   journal: JournalEntry[];
   company_account: string | null;
   bank_balance_cents: number;
+  boat_value_cents: number;
+  check: { assets_cents: number; capital_cents: number; balanced: boolean };
 }
 
 export interface Balance {
@@ -329,6 +332,8 @@ export const api = {
   removePhoto: (boatId: string, photoId: string) => call<{ ok: boolean }>("DELETE", `/api/boats/${boatId}/gallery/${photoId}`),
   costs: (boatId: string) => call<{ costs: CostEntry[]; balances: Balance[]; company_account: string | null }>("GET", `/api/boats/${boatId}/costs`),
   setCompanyAccount: (boatId: string, label: string) => call<{ ok: boolean }>("PUT", `/api/boats/${boatId}/company-account`, { label }),
+  addBoatValue: (boatId: string, c: { date: string; memo: string; amount_cents: number; member: string }) =>
+    call<{ id: string }>("POST", `/api/boats/${boatId}/boat-value`, c),
   addContribution: (boatId: string, c: { date: string; memo: string; amount_cents: number; member: string }) =>
     call<{ id: string }>("POST", `/api/boats/${boatId}/contributions`, c),
   addCost: (boatId: string, c: { date: string; description: string; category: string; amount_cents: number; paid_by?: string; paid_by_company?: boolean }) =>
@@ -353,8 +358,8 @@ export const api = {
   deleteBoat: (boatId: string) => call<{ ok: boolean }>("DELETE", `/api/boats/${boatId}`),
   boats: () => call<Boat[]>("GET", "/api/boats"),
   boat: (id: string) => call<Boat>("GET", `/api/boats/${id}`),
-  addBoat: (b: { name: string; home_port: string; description: string; timezone: string; share_percent: number }) => call<{ id: string }>("POST", "/api/boats", b),
-  editBoat: (boatId: string, b: { name: string; home_port: string; description: string; timezone: string }) => call<{ ok: boolean }>("PATCH", `/api/boats/${boatId}`, b),
+  addBoat: (b: { name: string; home_port: string; description: string; timezone: string; share_percent: number; legal_owner?: string }) => call<{ id: string }>("POST", "/api/boats", b),
+  editBoat: (boatId: string, b: { name: string; home_port: string; description: string; timezone: string; legal_owner: string }) => call<{ ok: boolean }>("PATCH", `/api/boats/${boatId}`, b),
   join: (boatId: string, role: Role, sharePercent: number | null, message: string) =>
     call<{ id: string }>("POST", `/api/boats/${boatId}/join-requests`, { role, share_percent: sharePercent, message }),
   setShare: (boatId: string, sharePercent: number) => call<{ ok: boolean }>("PATCH", `/api/boats/${boatId}/my-share`, { share_percent: sharePercent }),

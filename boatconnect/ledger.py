@@ -39,6 +39,7 @@ def expense_name(key: str) -> str:
 
 ALLOCATED = "allocated:costs"
 COMPANY_BANK = "bank:company"
+BOAT = "asset:boat"
 
 
 def capital_key(user_id: str) -> str:
@@ -67,12 +68,36 @@ def cost_entries(amount_cents: int, category: str, paid_by: str, owners: Sequenc
     return [{"memo": "paid by owner", "lines": paid}, {"memo": "shared among owners", "lines": allocation}]
 
 
-def company_cost_entries(amount_cents: int, category: str) -> List[Dict]:
-    """A cost paid from the company bank account: the expense is debited and the bank credited. No owner carries it."""
+def company_cost_entries(amount_cents: int, category: str, owners: Sequence[Tuple[str, float]]) -> List[Dict]:
+    """A cost the company pays from its bank account. The expense is debited and the bank credited; then, as for any cost,
+    each owner's capital is debited with their share (the company's expenses are shared equally by interest)."""
     if amount_cents <= 0:
         raise ValueError("a cost must be more than zero")
-    return [{"memo": "paid from company account",
-             "lines": [line(expense_key(category), debit=amount_cents), line(COMPANY_BANK, credit=amount_cents)]}]
+    if not owners:
+        raise ValueError("a cost needs at least one owner to share it")
+    paid = [line(expense_key(category), debit=amount_cents), line(COMPANY_BANK, credit=amount_cents)]
+    shares = split_cents(amount_cents, owners)
+    allocation = [line(capital_key(user_id), debit=part) for user_id, part in shares.items() if part]
+    allocation.append(line(ALLOCATED, credit=amount_cents))
+    return [{"memo": "paid from company account", "lines": paid}, {"memo": "shared among owners", "lines": allocation}]
+
+
+def boat_entry(amount_cents: int, member: str) -> Dict:
+    """The boat contributed to the company: the boat is an asset, and the member who contributed it is credited."""
+    if amount_cents <= 0:
+        raise ValueError("the boat's value must be more than zero")
+    return {"memo": "boat contributed to the company", "lines": [line(BOAT, debit=amount_cents), line(capital_key(member), credit=amount_cents)]}
+
+
+def balance_check(lines: Sequence[Dict]) -> Dict:
+    """Assets (the bank account and the boat) against owner capital. They must be equal: the company owes its owners exactly
+    what it holds."""
+    totals: Dict[str, int] = {}
+    for l in lines:
+        totals[l["account"]] = totals.get(l["account"], 0) + l["debit_cents"] - l["credit_cents"]
+    assets = totals.get(COMPANY_BANK, 0) + totals.get(BOAT, 0)
+    capital = -sum(v for k, v in totals.items() if k.startswith("capital:"))
+    return {"assets_cents": assets, "capital_cents": capital, "balanced": assets == capital}
 
 
 def contribution_entry(amount_cents: int, member: str) -> Dict:
@@ -106,6 +131,8 @@ def account_balances(lines: Sequence[Dict], names: Dict[str, str]) -> List[Dict]
     for key, amount in totals.items():
         if key == COMPANY_BANK:
             label, kind, balance = "Company bank account", "bank", amount
+        elif key == BOAT:
+            label, kind, balance = "Boat", "bank", amount
         elif key == ALLOCATED:
             label, kind, balance = "Costs allocated to owners", "allocation", amount
         elif key.startswith("capital:"):
