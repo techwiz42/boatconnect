@@ -359,8 +359,6 @@ export const api = {
     const qs = query.toString();
     return `/api/boats/${boatId}/ledger.csv${qs ? `?${qs}` : ""}`;
   },
-  addSettlement: (boatId: string, s: { date: string; memo: string; amount_cents: number; from_user: string; to_user: string }) =>
-    call<{ id: string }>("POST", `/api/boats/${boatId}/settlements`, s),
   deleteBoat: (boatId: string) => call<{ ok: boolean }>("DELETE", `/api/boats/${boatId}`),
   boats: () => call<Boat[]>("GET", "/api/boats"),
   boat: (id: string) => call<Boat>("GET", `/api/boats/${id}`),
