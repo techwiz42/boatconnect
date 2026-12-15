@@ -163,7 +163,21 @@ def within(lines: Sequence[Dict], start: Optional[str], end: Optional[str]) -> L
     return [l for l in lines if (start is None or l["date"] >= start) and (end is None or l["date"] <= end)]
 
 
-def journal(lines: Sequence[Dict]) -> List[Dict]:
+def account_label(key: str, names: Dict[str, str]) -> str:
+    """What an account is called for people: never its internal key."""
+    if key == BOAT:
+        return "Boat"
+    if key == COMPANY_BANK:
+        return "Company bank account"
+    if key == ALLOCATED:
+        return "Costs allocated to owners"
+    if key.startswith("capital:"):
+        name = names.get(key.split(":", 1)[1], "")
+        return f"{name}'s Capital Account" if name else "Owner's Capital Account"
+    return expense_name(key)
+
+
+def journal(lines: Sequence[Dict], names: Optional[Dict[str, str]] = None) -> List[Dict]:
     """The journal: each posted entry with its lines, in date order. Each entry says who posted it and when; an adjustment
     says which entry it reverses and why."""
     entries: Dict[tuple, Dict] = {}
@@ -172,7 +186,8 @@ def journal(lines: Sequence[Dict]) -> List[Dict]:
         entry = entries.setdefault(key, {"date": l["date"], "source_id": l["source_id"], "kind": l["kind"], "memo": l["memo"],
                                          "posted_by": l.get("created_by_name"), "posted_at": l.get("created_at"),
                                          "adjusts": l.get("adjusts"), "lines": []})
-        entry["lines"].append({"account": l["account"], "debit_cents": l["debit_cents"], "credit_cents": l["credit_cents"]})
+        entry["lines"].append({"account": l["account"], "account_name": account_label(l["account"], names or {}),
+                               "debit_cents": l["debit_cents"], "credit_cents": l["credit_cents"]})
     return [entries[k] for k in sorted(entries)]
 
 

@@ -263,7 +263,7 @@ export interface JournalEntry {
   posted_at: number | null;
   adjusts: string | null;
   reversal?: { reversed_by: string | null; reversed_at: number | null; reason: string };
-  lines: { account: string; debit_cents: number; credit_cents: number }[];
+  lines: { account: string; account_name: string; debit_cents: number; credit_cents: number }[];
 }
 
 export interface LedgerReport {

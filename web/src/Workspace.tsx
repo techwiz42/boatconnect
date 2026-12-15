@@ -541,7 +541,7 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
                 )}
                 {j.lines.map((l) => (
                   <div key={`${l.account}-${l.debit_cents}-${l.credit_cents}`} className="hint">
-                    {l.account} {l.debit_cents > 0 ? `debit ${money(l.debit_cents)}` : `credit ${money(l.credit_cents)}`}
+                    {l.account_name} {l.debit_cents > 0 ? `debit ${money(l.debit_cents)}` : `credit ${money(l.credit_cents)}`}
                   </div>
                 ))}
               </li>
