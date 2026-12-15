@@ -263,6 +263,10 @@ class CostIn(BaseModel):
     paid_by_company: bool = False
 
 
+class ReversalIn(BaseModel):
+    reason: str = Field(min_length=3, max_length=200)
+
+
 class CompanyAccountIn(BaseModel):
     label: str = Field(min_length=1, max_length=120)
 
@@ -895,6 +899,8 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
         members = await app.state.store.run(app.state.store.members, boat_id)
         names = {m["user_id"]: m["name"] for m in members}
         period = ledger.within(lines, start, end)
+        reversed_by = {l["adjusts"]: {"reversed_by": l["created_by_name"], "reversed_at": l["created_at"], "reason": l["reason"]}
+                       for l in lines if l["adjusts"]}
         accounts = [r for r in ledger.account_balances(period, names) if r["kind"] in ("expense", "allocation")]
         as_of_end = ledger.within(lines, None, end)
         # Every owner appears, even with nothing posted yet; crew have no capital account.
@@ -904,9 +910,20 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
                          key=lambda row: (-row["balance_cents"], row["name"].lower()))
         by_kind = {r["name"]: r["balance_cents"] for r in ledger.account_balances(as_of_end, names) if r["kind"] == "bank"}
         label = await app.state.store.run(app.state.store.company_account, boat_id)
-        return {"start": start, "end": end, "accounts": accounts, "capital": capital, "journal": ledger.journal(period),
+        journal = ledger.journal(period)
+        for entry in journal:
+            if entry["source_id"] in reversed_by:
+                entry["reversal"] = reversed_by[entry["source_id"]]
+        return {"start": start, "end": end, "accounts": accounts, "capital": capital, "journal": journal,
                 "company_account": label, "bank_balance_cents": by_kind.get("Company bank account", 0),
                 "boat_value_cents": by_kind.get("Boat", 0), "check": ledger.balance_check(as_of_end)}
+
+    @app.post("/api/boats/{boat_id}/ledger/{source_id}/reverse", status_code=201, dependencies=[Depends(same_origin)])
+    async def reverse_entry(boat_id: str, source_id: str, body: ReversalIn, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, str]:
+        """Adjust a journal entry. The reversal is flagged with who did it, when and why; the original stays in the journal."""
+        await owner_of(boat_id, user, "adjust the ledger")
+        reversal_id = await db(app.state.store.reverse_entry, boat_id, user["id"], source_id, body.reason)
+        return {"id": reversal_id}
 
     @app.get("/api/boats/{boat_id}/ledger.csv")
     async def export_ledger(boat_id: str, start: Optional[str] = Query(default=None), end: Optional[str] = Query(default=None),
@@ -962,7 +979,7 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
     @app.delete("/api/boats/{boat_id}/costs/{cost_id}", dependencies=[Depends(same_origin)])
     async def remove_cost(boat_id: str, cost_id: str, user: Dict[str, Any] = Depends(current_user)) -> Dict[str, bool]:
         await owner_of(boat_id, user, "change the costs")
-        await db(app.state.store.delete_cost, cost_id, boat_id)
+        await db(app.state.store.delete_cost, cost_id, boat_id, user["id"])
         return {"ok": True}
 
     @app.get("/api/boats/{boat_id}/photo")

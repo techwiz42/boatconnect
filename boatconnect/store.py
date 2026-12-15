@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import ledger
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 NAME_CHARS = 60
 BOAT_NAME_CHARS = 80
@@ -210,6 +210,15 @@ ALTER TABLE boats ADD COLUMN legal_owner TEXT NOT NULL DEFAULT '';
 """
 
 
+MIGRATE_10_TO_11 = """
+ALTER TABLE ledger_lines ADD COLUMN created_by TEXT;
+ALTER TABLE ledger_lines ADD COLUMN created_at REAL;
+ALTER TABLE ledger_lines ADD COLUMN adjusts TEXT;
+ALTER TABLE ledger_lines ADD COLUMN reason TEXT NOT NULL DEFAULT '';
+CREATE INDEX ledger_adjusts ON ledger_lines(adjusts);
+"""
+
+
 class StoreError(Exception):
     """A request the store refuses (a duplicate email, an overlapping booking). The message is safe to show the user."""
 
@@ -230,8 +239,9 @@ class Store:
                 db.executescript(MIGRATE_7_TO_8)
                 db.executescript(MIGRATE_8_TO_9)
                 db.executescript(MIGRATE_9_TO_10)
+                db.executescript(MIGRATE_10_TO_11)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            elif version in (1, 2, 3, 4, 5, 6, 7, 8, 9):
+            elif version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10):
                 if version == 1:
                     db.executescript(MIGRATE_1_TO_2)
                 if version in (1, 2):
@@ -248,7 +258,9 @@ class Store:
                     db.executescript(MIGRATE_7_TO_8)
                 if version < 9:
                     db.executescript(MIGRATE_8_TO_9)
-                db.executescript(MIGRATE_9_TO_10)
+                if version < 10:
+                    db.executescript(MIGRATE_9_TO_10)
+                db.executescript(MIGRATE_10_TO_11)
                 _backfill_ledger(db)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             elif version != SCHEMA_VERSION:
@@ -976,14 +988,14 @@ class Store:
                 owners = _owners_by_boat(db).get(boat_id, [])
                 if not owners:
                     raise StoreError("a boat needs an owner before its costs can be shared")
-                _post_ledger(db, boat_id, cost_id, "cost", date_iso, description, ledger.company_cost_entries(amount_cents, category, owners))
+                _post_ledger(db, boat_id, cost_id, "cost", date_iso, description, ledger.company_cost_entries(amount_cents, category, owners), user_id)
                 return cost_id
             owners = _owners_by_boat(db).get(boat_id, [])
             if not any(uid == paid_by for uid, _ in owners):
                 raise StoreError("the person who paid must be an owner of this boat; crew do not share costs")
             db.execute("INSERT INTO cost_entries (id, boat_id, date, description, category, amount_cents, paid_by, paid_by_company, created_by, created_at) "
                        "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)", (cost_id, boat_id, date_iso, description, category, amount_cents, paid_by, user_id, time.time()))
-            _post_ledger(db, boat_id, cost_id, "cost", date_iso, description, ledger.cost_entries(amount_cents, category, paid_by, owners))
+            _post_ledger(db, boat_id, cost_id, "cost", date_iso, description, ledger.cost_entries(amount_cents, category, paid_by, owners), user_id)
         return cost_id
 
     def set_company_account(self, boat_id: str, user_id: str, label: str) -> None:
@@ -1012,7 +1024,7 @@ class Store:
             if not any(uid == member for uid, _ in _owners_by_boat(db).get(boat_id, [])):
                 raise StoreError("the boat is contributed by an owner of this boat")
             _post_ledger(db, boat_id, value_id, "contribution", date_iso, memo or "Boat contributed to the company",
-                         [ledger.boat_entry(amount_cents, member)])
+                         [ledger.boat_entry(amount_cents, member)], user_id)
         return value_id
 
     def add_contribution(self, boat_id: str, user_id: str, date_iso: str, memo: str, amount_cents: int, member: str) -> str:
@@ -1028,15 +1040,23 @@ class Store:
             if not any(uid == member for uid, _ in _owners_by_boat(db).get(boat_id, [])):
                 raise StoreError("a payment into the company is by an owner of this boat")
             _post_ledger(db, boat_id, contribution_id, "contribution", date_iso, memo or "Paid into company account",
-                         [ledger.contribution_entry(amount_cents, member)])
+                         [ledger.contribution_entry(amount_cents, member)], user_id)
         return contribution_id
 
-    def delete_cost(self, cost_id: str, boat_id: str) -> None:
+    def delete_cost(self, cost_id: str, boat_id: str, user_id: str) -> None:
+        """Remove a cost from the lists. Its journal entries are reversed, not erased: the reversal says who removed it and when."""
         with self._connect() as db:
             cur = db.execute("DELETE FROM cost_entries WHERE id = ? AND boat_id = ?", (cost_id, boat_id))
             if cur.rowcount == 0:
                 raise StoreError("that cost is not on this boat")
-            db.execute("DELETE FROM ledger_lines WHERE source_id = ? AND boat_id = ?", (cost_id, boat_id))
+            _reverse(db, boat_id, cost_id, user_id, "Cost removed from the lists")
+
+    def reverse_entry(self, boat_id: str, user_id: str, source_id: str, reason: str) -> str:
+        """Adjust a journal entry: post the opposite lines, flagged with who did it, when, and why. The original stays in the journal."""
+        reason = _required_text(reason, "say why the entry is being reversed", 200)
+        with self._connect() as db:
+            _require_boat(db, boat_id)
+            return _reverse(db, boat_id, source_id, user_id, reason)
 
     def add_settlement(self, boat_id: str, user_id: str, date_iso: str, memo: str, amount_cents: int, from_user: str, to_user: str) -> str:
         _check_date(date_iso)
@@ -1052,12 +1072,13 @@ class Store:
             if from_user not in owners or to_user not in owners:
                 raise StoreError("a settlement is only between owners of this boat")
             _post_ledger(db, boat_id, settlement_id, "settlement", date_iso, memo or "Settlement",
-                         [ledger.settlement_entry(amount_cents, from_user, to_user)])
+                         [ledger.settlement_entry(amount_cents, from_user, to_user)], user_id)
         return settlement_id
 
     def ledger_lines(self, boat_id: str) -> List[Dict[str, Any]]:
         with self._connect() as db:
-            rows = db.execute("SELECT * FROM ledger_lines WHERE boat_id = ? ORDER BY date, source_id, entry_no, id", (boat_id,)).fetchall()
+            rows = db.execute("SELECT l.*, u.name AS created_by_name FROM ledger_lines l LEFT JOIN users u ON u.id = l.created_by "
+                              "WHERE l.boat_id = ? ORDER BY l.date, l.source_id, l.entry_no, l.id", (boat_id,)).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -1087,6 +1108,25 @@ def _clean_url(value: Any) -> str:
     return url
 
 
+def _reverse(db: sqlite3.Connection, boat_id: str, source_id: str, user_id: str, reason: str) -> str:
+    rows = db.execute("SELECT entry_no, date, kind, memo, account, debit_cents, credit_cents, adjusts FROM ledger_lines "
+                      "WHERE source_id = ? AND boat_id = ? ORDER BY entry_no, id", (source_id, boat_id)).fetchall()
+    if not rows:
+        raise StoreError("that entry is not in this boat's ledger")
+    if rows[0]["adjusts"] is not None:
+        raise StoreError("an adjustment cannot itself be reversed; enter the correction as a new entry")
+    if db.execute("SELECT 1 FROM ledger_lines WHERE adjusts = ? AND boat_id = ? LIMIT 1", (source_id, boat_id)).fetchone():
+        raise StoreError("that entry has already been reversed")
+    reversal_id = uuid.uuid4().hex
+    entries: Dict[int, Dict] = {}
+    for r in rows:
+        entry = entries.setdefault(r["entry_no"], {"memo": f"Reversal: {reason}", "lines": []})
+        entry["lines"].append({"account": r["account"], "debit_cents": r["credit_cents"], "credit_cents": r["debit_cents"]})
+    _post_ledger(db, boat_id, reversal_id, rows[0]["kind"], time.strftime("%Y-%m-%d"), f"Reversal: {reason}",
+                 [entries[k] for k in sorted(entries)], user_id, adjusts=source_id, reason=reason)
+    return reversal_id
+
+
 def _owners_by_boat(db: sqlite3.Connection) -> Dict[str, List[Tuple[str, float]]]:
     out: Dict[str, List[Tuple[str, float]]] = {}
     for row in db.execute("SELECT boat_id, user_id, share_percent FROM memberships WHERE role = 'owner' ORDER BY boat_id, user_id"):
@@ -1094,13 +1134,16 @@ def _owners_by_boat(db: sqlite3.Connection) -> Dict[str, List[Tuple[str, float]]
     return out
 
 
-def _post_ledger(db: sqlite3.Connection, boat_id: str, source_id: str, kind: str, date_iso: str, memo: str, entries: List[Dict]) -> None:
+def _post_ledger(db: sqlite3.Connection, boat_id: str, source_id: str, kind: str, date_iso: str, memo: str, entries: List[Dict],
+                 user_id: Optional[str], adjusts: Optional[str] = None, reason: str = "") -> None:
+    """Record journal lines. Every line says who posted it and when; an adjustment also names the entry it adjusts."""
+    now = time.time()
     for entry_no, entry in enumerate(entries, start=1):
         for line in entry["lines"]:
-            db.execute("INSERT INTO ledger_lines (boat_id, source_id, kind, entry_no, date, memo, account, debit_cents, credit_cents) "
-                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            db.execute("INSERT INTO ledger_lines (boat_id, source_id, kind, entry_no, date, memo, account, debit_cents, credit_cents, "
+                       "created_by, created_at, adjusts, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (boat_id, source_id, kind, entry_no, date_iso, memo or entry["memo"], line["account"],
-                        line["debit_cents"], line["credit_cents"]))
+                        line["debit_cents"], line["credit_cents"], user_id, now, adjusts, reason))
 
 
 def _backfill_ledger(db: sqlite3.Connection) -> None:
@@ -1113,7 +1156,7 @@ def _backfill_ledger(db: sqlite3.Connection) -> None:
         if row["id"] in posted or not any(uid == row["paid_by"] for uid, _ in boat_owners):
             continue
         entries = ledger.cost_entries(row["amount_cents"], row["category"], row["paid_by"], boat_owners)
-        _post_ledger(db, row["boat_id"], row["id"], "cost", row["date"], row["description"], entries)
+        _post_ledger(db, row["boat_id"], row["id"], "cost", row["date"], row["description"], entries, None)
 
 
 def _require_boat(db: sqlite3.Connection, boat_id: str) -> None:

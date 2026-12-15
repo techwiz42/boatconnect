@@ -257,8 +257,12 @@ export interface LedgerAccount {
 export interface JournalEntry {
   date: string;
   source_id: string;
-  kind: "cost" | "settlement";
+  kind: "cost" | "settlement" | "contribution";
   memo: string;
+  posted_by: string | null;
+  posted_at: number | null;
+  adjusts: string | null;
+  reversal?: { reversed_by: string | null; reversed_at: number | null; reason: string };
   lines: { account: string; debit_cents: number; credit_cents: number }[];
 }
 
@@ -332,6 +336,8 @@ export const api = {
   removePhoto: (boatId: string, photoId: string) => call<{ ok: boolean }>("DELETE", `/api/boats/${boatId}/gallery/${photoId}`),
   costs: (boatId: string) => call<{ costs: CostEntry[]; balances: Balance[]; company_account: string | null }>("GET", `/api/boats/${boatId}/costs`),
   setCompanyAccount: (boatId: string, label: string) => call<{ ok: boolean }>("PUT", `/api/boats/${boatId}/company-account`, { label }),
+  reverseEntry: (boatId: string, sourceId: string, reason: string) =>
+    call<{ id: string }>("POST", `/api/boats/${boatId}/ledger/${sourceId}/reverse`, { reason }),
   addBoatValue: (boatId: string, c: { date: string; memo: string; amount_cents: number; member: string }) =>
     call<{ id: string }>("POST", `/api/boats/${boatId}/boat-value`, c),
   addContribution: (boatId: string, c: { date: string; memo: string; amount_cents: number; member: string }) =>
