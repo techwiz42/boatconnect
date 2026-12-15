@@ -61,3 +61,14 @@ def test_removing_a_cost_keeps_its_history_and_flags_the_removal(approved_boat):
     removed = next(e for e in ledger["journal"] if e["source_id"] == cost_id)
     assert removed["reversal"]["reason"] == "Cost removed from the lists"
     assert removed["reversal"]["reversed_by"] == "Sam Skipper"
+
+
+def test_the_journal_names_accounts_for_people_and_never_shows_an_internal_id(approved_boat):
+    boat_id, sam = approved_boat
+    sam.post(f"/api/boats/{boat_id}/boat-value", json={"date": "2026-01-01", "memo": "Scooter", "amount_cents": 1500000, "member": sam.id})
+    sam.post(f"/api/boats/{boat_id}/costs", json={"date": "2026-06-01", "description": "Fuel", "category": "fuel", "amount_cents": 12000, "paid_by": sam.id})
+    names = [l["account_name"] for e in sam.get(f"/api/boats/{boat_id}/ledger").json()["journal"] for l in e["lines"]]
+    assert "Boat" in names and "Sam Skipper's Capital Account" in names and "Fuel" in names and "Costs allocated to owners" in names
+    assert not any(sam.id in n for n in names)
+    csv = sam.get(f"/api/boats/{boat_id}/ledger.csv").text
+    assert sam.id not in csv and "Sam Skipper's Capital Account" in csv

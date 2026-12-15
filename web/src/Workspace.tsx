@@ -395,7 +395,6 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
   const [end, setEnd] = useState("");
   const [report, setReport] = useState<LedgerReport | null>(null);
   const [error, setError] = useState("");
-  const [settle, setSettle] = useState({ date: today(), memo: "", amount: "", from_user: owners[0]?.user_id ?? "", to_user: owners[1]?.user_id ?? owners[0]?.user_id ?? "" });
   const [notice, setNotice] = useState("");
   const [companyLabel, setCompanyLabel] = useState("");
 
@@ -469,20 +468,6 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
     }
   }
 
-  async function record(e: FormEvent) {
-    e.preventDefault();
-    setError("");
-    setNotice("");
-    try {
-      await api.addSettlement(boatId, { date: settle.date, memo: settle.memo.trim(), amount_cents: toCents(settle.amount) ?? 0, from_user: settle.from_user, to_user: settle.to_user });
-      setSettle({ ...settle, memo: "", amount: "" });
-      setNotice("Settlement recorded.");
-      await load();
-    } catch (err) {
-      setError(errorText(err));
-    }
-  }
-
   useEffect(() => {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -533,8 +518,7 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
           <ul className="list">
             {report.capital.map((c) => (
               <li key={c.user_id}>
-                {c.name}: <strong>{money(c.balance_cents)}</strong>
-                <span className="hint"> {c.balance_cents === 0 ? "· nothing posted yet" : c.balance_cents > 0 ? "· the company owes this capital" : "· carries more than paid in"}</span>
+                {c.name}'s Capital Account: <strong>{money(c.balance_cents)}</strong>
               </li>
             ))}
           </ul>
@@ -557,7 +541,7 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
                 )}
                 {j.lines.map((l) => (
                   <div key={`${l.account}-${l.debit_cents}-${l.credit_cents}`} className="hint">
-                    {l.account} {l.debit_cents > 0 ? `debit ${money(l.debit_cents)}` : `credit ${money(l.credit_cents)}`}
+                    {l.account_name} {l.debit_cents > 0 ? `debit ${money(l.debit_cents)}` : `credit ${money(l.credit_cents)}`}
                   </div>
                 ))}
               </li>
@@ -591,25 +575,7 @@ function LedgerPanel({ boatId, members }: { boatId: string; members: { user_id: 
         </label>
         <button type="submit" className="button">Record payment</button>
       </form>
-      <form className="form" onSubmit={record}>
-        <h4>Record a settlement</h4>
-        <p className="hint">One owner pays another. Use it when money changes hands to square up.</p>
-        <label>Date<input type="date" required value={settle.date} onChange={(e) => setSettle({ ...settle, date: e.target.value })} /></label>
-        <label>Note<input maxLength={200} value={settle.memo} onChange={(e) => setSettle({ ...settle, memo: e.target.value })} /></label>
-        <label>Amount (dollars)<input required inputMode="decimal" value={settle.amount} onChange={(e) => setSettle({ ...settle, amount: e.target.value })} /></label>
-        <label>From
-          <select value={settle.from_user} onChange={(e) => setSettle({ ...settle, from_user: e.target.value })}>
-            {owners.map((m) => <option key={m.user_id} value={m.user_id}>{m.name}</option>)}
-          </select>
-        </label>
-        <label>To
-          <select value={settle.to_user} onChange={(e) => setSettle({ ...settle, to_user: e.target.value })}>
-            {owners.map((m) => <option key={m.user_id} value={m.user_id}>{m.name}</option>)}
-          </select>
-        </label>
-        <button type="submit" className="button">Record settlement</button>
-        {notice && <p className="hint">{notice}</p>}
-      </form>
+      {notice && <p className="hint">{notice}</p>}
     </div>
   );
 }

@@ -910,7 +910,7 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
                          key=lambda row: (-row["balance_cents"], row["name"].lower()))
         by_kind = {r["name"]: r["balance_cents"] for r in ledger.account_balances(as_of_end, names) if r["kind"] == "bank"}
         label = await app.state.store.run(app.state.store.company_account, boat_id)
-        journal = ledger.journal(period)
+        journal = ledger.journal(period, names)
         for entry in journal:
             if entry["source_id"] in reversed_by:
                 entry["reversal"] = reversed_by[entry["source_id"]]
@@ -931,12 +931,14 @@ def create_app(store: Optional[Store] = None, cookie_secure: bool = False, admin
         await owner_of(boat_id, user, "export the ledger")
         start, end = _period(start, end)
         lines = await app.state.store.run(app.state.store.ledger_lines, boat_id)
+        members = await app.state.store.run(app.state.store.members, boat_id)
+        names = {m["user_id"]: m["name"] for m in members}
         out = io.StringIO()
         writer = csv.writer(out)
         writer.writerow(["date", "entry", "kind", "memo", "account", "debit", "credit"])
-        for entry in ledger.journal(ledger.within(lines, start, end)):
+        for entry in ledger.journal(ledger.within(lines, start, end), names):
             for l in entry["lines"]:
-                writer.writerow([entry["date"], entry["source_id"], entry["kind"], ledger.csv_safe(entry["memo"]), l["account"],
+                writer.writerow([entry["date"], entry["source_id"], entry["kind"], ledger.csv_safe(entry["memo"]), l["account_name"],
                                  ledger.dollars(l["debit_cents"]), ledger.dollars(l["credit_cents"])])
         name = f"ledger-{start or 'start'}-to-{end or 'today'}.csv"
         return Response(content=out.getvalue(), media_type="text/csv",
